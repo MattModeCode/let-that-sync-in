@@ -6,8 +6,8 @@
 <key>CFBundleName</key><string>Let That Sync In</string>
 <key>CFBundleIdentifier</key><string>app.letthatsyncin.mac</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>1</string>
-<key>CFBundleShortVersionString</key><string>0.1.0</string>
+<key>CFBundleVersion</key><string>2</string>
+<key>CFBundleShortVersionString</key><string>0.1.1</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>NSPhotoLibraryUsageDescription</key><string>Export your photos, videos and Live Photos to the drives you choose and verify them before confirmed removal.</string>
 <key>NSPhotoLibraryAddUsageDescription</key><string>Manage selected, verified media only after you confirm.</string>

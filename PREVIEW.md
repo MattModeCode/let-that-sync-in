@@ -1,4 +1,4 @@
-# Let That Sync In 0.1.0
+# Let That Sync In 0.1.1
 
 Early test build for Apple silicon Macs running macOS 15 or later. The app uses an ad hoc signature. It has not been notarized and macOS may block it.
 
@@ -9,5 +9,5 @@ Use sample data only. Avoid removing originals or testing against a personal Pho
 Download both assets into the same folder. To check the download, open Terminal there and run the following command.
 
 ```sh
-shasum -a 256 -c Let-That-Sync-In-0.1.0-macOS-arm64.zip.sha256
+shasum -a 256 -c Let-That-Sync-In-0.1.1-macOS-arm64.zip.sha256
 ```
