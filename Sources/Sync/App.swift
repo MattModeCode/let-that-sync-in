@@ -68,6 +68,16 @@ struct Dashboard: View {
           Label(titles[i], systemImage: icons[i]).tag(i).padding(.vertical, 5)
         }
       }.navigationSplitViewColumnWidth(min: 170, ideal: 195)
+        .safeAreaInset(edge: .top) {
+          HStack(spacing: 6) {
+            Image(nsImage: NSApp.applicationIconImage)
+              .resizable().scaledToFit().frame(width: 36, height: 36)
+              .accessibilityHidden(true)
+            Text("Let That Sync In").font(.headline)
+          }
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(.horizontal, 12).padding(.vertical, 6)
+        }
         .safeAreaInset(edge: .bottom) {
           Toggle(
             "Open at login",
