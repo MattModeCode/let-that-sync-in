@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>Sync</string>
+<key>CFBundleIconFile</key><string>AppIcon.icns</string>
+<key>CFBundleName</key><string>Let That Sync In</string>
+<key>CFBundleIdentifier</key><string>app.letthatsyncin.mac</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>0.1.0</string>
+<key>LSMinimumSystemVersion</key><string>15.0</string>
+<key>NSPhotoLibraryUsageDescription</key><string>Export your photos, videos and Live Photos to the drives you choose and verify them before confirmed removal.</string>
+<key>NSPhotoLibraryAddUsageDescription</key><string>Manage selected, verified media only after you confirm.</string>
+<key>NSRemovableVolumesUsageDescription</key><string>Save verified copies on your selected drives.</string>
+</dict></plist>
