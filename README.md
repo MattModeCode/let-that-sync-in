@@ -28,7 +28,7 @@
 
 ## Install
 
-Use disposable test files for this preview and keep your existing backups. The [Releases page](https://github.com/MattModeCode/let-that-sync-in-macos/releases) lists available builds. The first preview targets **Apple silicon and macOS 15 or later**. The preview uses an ad hoc signature and has not been notarized. macOS may block a downloaded copy.
+Use disposable test files for this preview and keep your existing backups. The [Releases page](https://github.com/MattModeCode/let-that-sync-in/releases) lists available builds. The first preview targets **Apple silicon and macOS 15 or later**. The preview uses an ad hoc signature and has not been notarized. macOS may block a downloaded copy.
 
 To build locally, install Xcode with a Swift 6 toolchain, open Terminal in the repository and run the following commands.
 
