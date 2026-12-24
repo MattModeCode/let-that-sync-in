@@ -76,12 +76,14 @@ struct Volume: Identifiable {
         includingResourceValuesForKeys: [.volumeIsLocalKey],
         options: [.skipHiddenVolumes]) ?? []
     var found = [Volume]()
-    for url in urls {
+    let mounted = urls.filter { $0.deletingLastPathComponent().path == "/Volumes" }
+    // Each query can take seconds on a slow drive, so ask about all of them at once.
+    let details = parallelMap(mounted) { disk("info", "-plist", $0.path) }
+    for (url, info) in zip(mounted, details) {
       var st = stat()
-      guard url.deletingLastPathComponent().path == "/Volumes",
+      guard let info,
         (try? url.resourceValues(forKeys: [.volumeIsLocalKey]))?.volumeIsLocal == true,
         lstat(url.path, &st) == 0, st.st_mode & S_IFMT == S_IFDIR,
-        let info = disk("info", "-plist", url.path),
         info["Internal"] as? Bool == false, info["WritableVolume"] as? Bool == true,
         info["MountPoint"] as? String == url.path,
         let bsd = info["DeviceIdentifier"] as? String,
