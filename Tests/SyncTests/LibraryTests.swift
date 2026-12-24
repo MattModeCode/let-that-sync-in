@@ -228,4 +228,80 @@ final class MirrorTests: XCTestCase {
       }
     }
   }
+
+  /// Needs a disposable disk image. Run fixture-test.sh.
+  final class EjectTests: XCTestCase {
+    private func diskutil(_ arguments: String...) throws -> Int32 {
+      let process = Process()
+      process.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
+      process.arguments = arguments
+      try process.run()
+      process.waitUntilExit()
+      return process.terminationStatus
+    }
+    @MainActor private func wait(_ why: String, _ done: () -> Bool) async throws {
+      for _ in 0..<150 where !done() { try await Task.sleep(for: .milliseconds(100)) }
+      XCTAssertTrue(done(), why)
+    }
+
+    @MainActor func testReleasedDriveUnmountsWithoutForce() async throws {
+      guard let mount = ProcessInfo.processInfo.environment["SYNC_FIXTURE_VOLUME"],
+        mount.hasPrefix("/Volumes/LTSFixture.")
+      else { throw XCTSkip("Requires a disposable disk image") }
+      let base = URL.currentDirectory().resolvingSymlinksInPath().appending(path: UUID().uuidString)
+      let source = base.appending(path: "Source")
+      try fm.createDirectory(at: source, withIntermediateDirectories: true)
+      defer { try? fm.removeItem(at: base) }
+      for i in 0..<400 {
+        try Data(repeating: UInt8(i % 251), count: 64 << 10).write(
+          to: source.appending(path: "\(i)"))
+      }
+      let volume = try Volume.fixture(root: URL(fileURLWithPath: mount), encrypted: true)
+      let marker = UUID().uuidString
+      try Data(marker.utf8).write(to: volume.root.appending(path: ".LetThatSyncIn-ID"))
+      let route = Route(drive: volume.id, source: source.path, target: "Eject")
+      defer { UserDefaults.standard.removeObject(forKey: route.id) }
+      let settings = Settings(
+        drives: [Drive(id: volume.id, name: "Test", marker: marker)], routes: [route])
+      try JSONEncoder().encode(settings).write(to: base.appending(path: "Settings.json"))
+
+      let model = Model(folder: base)
+      // Discovery ignores disk images, so hand the volume over until the job picks it up.
+      try await wait("Sync starts") {
+        model.volumes = [volume]
+        model.pump()
+        return model.meters[route.id] != nil
+      }
+      model.toggleEject()
+      XCTAssertTrue(model.volumes.isEmpty)
+      XCTAssertEqual(model.released.map(\.id), [volume.id])
+      try await wait("Everything stops") { model.openers[volume.id] == [] }
+      XCTAssertNil(model.meters[route.id])
+      model.pump()
+      XCTAssertNil(model.meters[route.id], "A released drive must not start syncing again")
+
+      // Another program holding a file is named, and only until it lets go.
+      model.toggleEject()
+      XCTAssertTrue(model.released.isEmpty)
+      let tail = Process()
+      tail.executableURL = URL(fileURLWithPath: "/usr/bin/tail")
+      tail.arguments = ["-f", volume.root.appending(path: ".LetThatSyncIn-ID").path]
+      tail.standardOutput = FileHandle.nullDevice
+      try tail.run()
+      defer { if tail.isRunning { tail.terminate() } }
+      try await wait("tail opens the file") { volume.openers().contains(tail.processIdentifier) }
+      try await Task.sleep(for: .seconds(2))  // Let discovery finish before setting volumes.
+      model.volumes = [volume]
+      model.toggleEject()
+      try await wait("The other program is named") { model.openers[volume.id] == ["tail"] }
+      XCTAssertNotEqual(try diskutil("unmount", mount), 0)
+      tail.terminate()
+      try await wait("The drive is free") { model.openers[volume.id] == [] }
+
+      XCTAssertEqual(try diskutil("unmount", mount), 0)
+      defer { _ = try? diskutil("mount", volume.name) }
+      model.refresh()
+      XCTAssertTrue(model.released.isEmpty, "An ejected drive syncs normally when it returns")
+    }
+  }
 #endif

@@ -116,13 +116,21 @@ func fingerprint(_ st: stat) -> String {
 }
 func fingerprint(_ u: URL) throws -> String { fingerprint(try inspect(u.path)) }
 
-func parallelMap<A, B>(_ items: [A], _ body: (A) -> B) -> [B] {
-  [B](unsafeUninitializedCapacity: items.count) { buffer, count in
-    guard let base = buffer.baseAddress, !items.isEmpty else { return }
-    DispatchQueue.concurrentPerform(iterations: items.count) { i in
-      (base + i).initialize(to: body(items[i]))
+/// Once the calling task is cancelled, the remaining items become `skip` without running `body`.
+func parallelMap<A, B>(_ items: [A], skip: B? = nil, _ body: (A) -> B) -> [B] {
+  // The worker threads are outside the task, where Task.isCancelled is always false.
+  withUnsafeCurrentTask { task in
+    [B](unsafeUninitializedCapacity: items.count) { buffer, count in
+      guard let base = buffer.baseAddress, !items.isEmpty else { return }
+      DispatchQueue.concurrentPerform(iterations: items.count) { i in
+        if let skip, task?.isCancelled == true {
+          (base + i).initialize(to: skip)
+        } else {
+          (base + i).initialize(to: body(items[i]))
+        }
+      }
+      count = items.count
     }
-    count = items.count
   }
 }
 /// Runs `body` on at most `width` items at once. `receive` is called serially.

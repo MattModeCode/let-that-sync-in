@@ -114,6 +114,23 @@ extension CatalogTests {
 }
 
 extension CatalogTests {
+  func testParallelMapStopsWithItsTask() async {
+    let started = expectation(description: "Started")
+    started.assertForOverFulfill = false
+    let job = Task.detached {
+      parallelMap(Array(0..<5000), skip: false) { _ in
+        started.fulfill()
+        usleep(5000)
+        return true
+      }
+    }
+    await fulfillment(of: [started], timeout: 10)
+    job.cancel()
+    let result = await job.value
+    XCTAssertEqual(result.count, 5000)
+    XCTAssertLessThan(result.filter { $0 }.count, 1000)
+  }
+
   func testPrivateByDefault() throws {
     let initial = Settings()
     XCTAssertTrue(initial.drives.isEmpty)

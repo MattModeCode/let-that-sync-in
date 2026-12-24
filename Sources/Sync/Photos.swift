@@ -4,6 +4,7 @@ import CryptoKit
 import Foundation
 import Photos
 import UniformTypeIdentifiers
+import os
 
 enum PhotoEngine {
   private struct Failure: LocalizedError {
@@ -55,6 +56,7 @@ enum PhotoEngine {
     defer { try? f.close() }
     var h = SHA256()
     while let block = try f.read(upToCount: 4 << 20), !block.isEmpty {
+      try Task.checkCancellation()
       h.update(data: block)
     }
     return hex(h.finalize())
@@ -93,6 +95,7 @@ enum PhotoEngine {
     }
     var result = [String: Entry]()
     for case let file as URL in list {
+      try Task.checkCancellation()
       var info = stat()
       guard lstat(file.path, &info) == 0, [S_IFDIR, S_IFREG].contains(info.st_mode & S_IFMT) else {
         throw Failure(
@@ -178,25 +181,31 @@ enum PhotoEngine {
     var failure: Error?
     let options = PHAssetResourceRequestOptions()
     options.isNetworkAccessAllowed = false
-    return try await withCheckedThrowingContinuation { continuation in
-      PHAssetResourceManager.default().requestData(
-        for: resource, options: options,
-        dataReceivedHandler: { data in
-          guard failure == nil else { return }
-          do {
-            try check(valid)
-            try file?.write(contentsOf: data)
-            h.update(data: data)
-            progress("Copying", Int64(data.count))
-          } catch { failure = error }
-        },
-        completionHandler: { error in
-          do {
-            if let e = failure ?? error { throw e }
-            try file?.synchronize()
-            continuation.resume(returning: hex(h.finalize()))
-          } catch { continuation.resume(throwing: error) }
-        })
+    // PhotoKit calls back outside the task, where Task.isCancelled is always false.
+    let stopped = OSAllocatedUnfairLock(initialState: false)
+    return try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { continuation in
+        PHAssetResourceManager.default().requestData(
+          for: resource, options: options,
+          dataReceivedHandler: { data in
+            guard failure == nil else { return }
+            do {
+              try check { !stopped.withLock { $0 } && valid() }
+              try file?.write(contentsOf: data)
+              h.update(data: data)
+              progress("Copying", Int64(data.count))
+            } catch { failure = error }
+          },
+          completionHandler: { error in
+            do {
+              if let e = failure ?? error { throw e }
+              try file?.synchronize()
+              continuation.resume(returning: hex(h.finalize()))
+            } catch { continuation.resume(throwing: error) }
+          })
+      }
+    } onCancel: {
+      stopped.withLock { $0 = true }
     }
   }
   static func intact(_ file: URL, in folder: URL, stamp: String?, hash: String) throws -> Bool {
@@ -211,7 +220,7 @@ enum PhotoEngine {
   private static func allIntact(
     _ hashes: [String: String], _ stamps: [String: String]?, in folder: URL
   ) -> Bool {
-    parallelMap(Array(hashes)) { path, sha in
+    parallelMap(Array(hashes), skip: false) { path, sha in
       (try? intact(folder.appendingPathComponent(path), in: folder, stamp: stamps?[path], hash: sha))
         == true
     }.allSatisfy { $0 }
@@ -404,6 +413,7 @@ enum PhotoEngine {
     let aside = base.appendingPathComponent("Removed/" + UUID().uuidString)
     if let list = fm.enumerator(at: target, includingPropertiesForKeys: nil) {
       while let url = list.nextObject() as? URL {
+        try Task.checkCancellation()
         guard files[String(url.path.dropFirst(target.path.count + 1))] == nil else { continue }
         try check(valid)
         try safe(url, root)
@@ -423,7 +433,7 @@ enum PhotoEngine {
     }
     let regular = files.filter { !$0.value.directory }.map { ($0.key, $0.value) }
     let done = recorded
-    let kept = parallelMap(regular) { path, file in
+    let kept = parallelMap(regular, skip: false) { path, file in
       done[path]?.file == file
         && (try? fingerprint(target.appendingPathComponent(path))) == done[path]?.stamp
     }
@@ -573,7 +583,7 @@ enum PhotoEngine {
       generation: generation, token: start, files: before, hashes: [:], items: [:])
     var estimated: Int64 = 0
     let files = Array(before)
-    let missing = parallelMap(files) { path, _ in
+    let missing = parallelMap(files, skip: false) { path, _ in
       !fm.fileExists(atPath: seed.appendingPathComponent(path).path)
         && !fm.fileExists(atPath: target.appendingPathComponent(path).path)
     }

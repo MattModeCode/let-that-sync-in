@@ -92,7 +92,7 @@ struct Work {
       }
     }
     // Compare with the drive's directory entries all at once. Contents are read only on a mismatch.
-    let current = parallelMap(found) { f in
+    let current = parallelMap(found, skip: false) { f in
       let old =
         known.map { $0[f.path] }
         ?? (try? db.rows("WHERE route=? AND path=?", [r.id, f.path]))?.first

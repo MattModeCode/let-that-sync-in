@@ -22,6 +22,7 @@
 | One-way sync | Deleting a file on your Mac leaves the external copy in place. **History** lets you restore earlier versions to a folder you choose. |
 | Fast checks | Unchanged files are recognized from their catalogue records, without reading them again, even after a drive is unplugged. Small files are copied in parallel. |
 | Pause | **Pause** stops at the next chunk. **Resume** continues from there. |
+| Prepare to eject | Stops copies, checks, cleanup and previews on every registered drive, then tells you when Finder can eject it. If another of your apps still has files open there, the app names it. Syncing picks up again when you reconnect the drive. |
 | Verified transfers | The app compares SHA-256 checksums and checks file metadata. If a copy stops halfway through, it checks the saved chunks before resuming. |
 | Photos | Quit Photos, then choose **Add Photos** on an APFS drive. Browse originals, Live Photo pairs and playable video exports in Finder. The app also keeps library recovery copies. |
 | Free up storage | Choose which drives must hold a copy, then pick whole folders or single files. Before each file is deleted, the app reads it in full and compares it with every chosen drive. A mismatch stays on your Mac. Delete permanently or move to Trash. |
