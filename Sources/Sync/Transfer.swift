@@ -307,8 +307,8 @@ enum Transfer {
     let src = try stamp(a.fileDescriptor)
     let dst = try stamp(b.fileDescriptor)
     guard !same(src, dst), src.st_size == dst.st_size,
-      try digest(a, { true }, { _, _ in }) == hash,
-      try digest(b, { true }, { _, _ in }) == hash,
+      try digest(a, { !Task.isCancelled }, { _, _ in }) == hash,
+      try digest(b, { !Task.isCancelled }, { _, _ in }) == hash,
       try metadataMatches(a.fileDescriptor, b.fileDescriptor)
     else { return false }
     try unchanged(source, src)

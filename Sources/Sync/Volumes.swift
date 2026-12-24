@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import IOKit
 
 struct Volume: Identifiable {
@@ -157,10 +157,25 @@ struct Volume: Identifiable {
     return marker
   }
 
-  func valid(_ marker: String) -> Bool {
+  var mounted: Bool {
     var st = stat()
     return lstat(root.path, &st) == 0 && st.st_mode & S_IFMT == S_IFDIR && st.st_dev == device
-      && Self.readMarker(root, device) == marker
+  }
+  func valid(_ marker: String) -> Bool { mounted && Self.readMarker(root, device) == marker }
+
+  /// Processes holding files open here. macOS hides those of other users and the system.
+  func openers() -> [pid_t] {
+    var pids = [pid_t](repeating: 0, count: 4096)
+    let bytes = proc_listpidspath(
+      UInt32(PROC_ALL_PIDS), 0, root.path,
+      UInt32(PROC_LISTPIDSPATH_PATH_IS_VOLUME | PROC_LISTPIDSPATH_EXCLUDE_EVTONLY), &pids,
+      Int32(pids.count * MemoryLayout<pid_t>.size))
+    return Array(pids.prefix(max(0, Int(bytes)) / MemoryLayout<pid_t>.size))
+  }
+  static func processName(_ pid: pid_t) -> String {
+    if let app = NSRunningApplication(processIdentifier: pid)?.localizedName { return app }
+    var name = [CChar](repeating: 0, count: 256)
+    return proc_name(pid, &name, 256) > 0 ? String(cString: name) : "process \(pid)"
   }
 }
 

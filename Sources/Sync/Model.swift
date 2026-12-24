@@ -1,4 +1,5 @@
 import AppKit
+import Quartz
 import SQLite3
 import ServiceManagement
 import SwiftUI
@@ -57,6 +58,10 @@ private func freeSpace() -> Int64 {
   @Published var notice = ""
   @Published var busy = false
   @Published var paused = false
+  /// Drives left alone so they can be ejected. Hidden from `volumes` until they unmount.
+  @Published private(set) var released = [Volume]()
+  /// What still has files open on each released drive. No entry while this app is stopping.
+  @Published private(set) var openers = [String: [String]]()
   @Published var page = 0
   @Published var login = SMAppService.mainApp.status == .enabled
   @Published var removal: Removal?
@@ -67,8 +72,10 @@ private func freeSpace() -> Int64 {
     discovering = false
   private var photosRest = [String: Date](), generation = 0, removing: Task<Void, Never>?
   private var activity: NSObjectProtocol?
-  private var file: URL { support.appending(path: "Settings.json") }
-  init() {
+  private let folder: URL
+  private var file: URL { folder.appending(path: "Settings.json") }
+  init(folder: URL = support) {
+    self.folder = folder
     // The default of 256 open files is easily reached, and a failed open looks like a lost drive.
     var limit = rlimit()
     if getrlimit(RLIMIT_NOFILE, &limit) == 0 {
@@ -77,8 +84,8 @@ private func freeSpace() -> Int64 {
     }
     do {
       try fm.createDirectory(
-        at: support, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-      db = try Catalog(support.appending(path: "Index.sqlite"))
+        at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+      db = try Catalog(folder.appending(path: "Index.sqlite"))
       if fm.fileExists(atPath: file.path) {
         config = try JSONDecoder().decode(Settings.self, from: Data(contentsOf: file))
       }
@@ -186,10 +193,13 @@ private func freeSpace() -> Int64 {
     }
   }
   func refresh() {
+    // Before the early return, so a quick eject and reconnect is never missed.
+    released.removeAll { !$0.mounted }
     if discovering { return }
     discovering = true
     Task {
-      volumes = await Task.detached { Volume.discover() }.value
+      let found = await Task.detached { Volume.discover() }.value
+      volumes = found.filter { v in !released.contains { $0.id == v.id } }
       discovering = false
       library.update(config, volumes)
       for r in config.routes {
@@ -274,6 +284,7 @@ private func freeSpace() -> Int64 {
   }
   func status(_ r: Route) -> String {
     if let m = meters[r.id] { return m.phase }
+    if released.contains(where: { $0.id == r.drive }) { return "Stopped for eject" }
     if let issue = issues[r.id] { return issue }
     if full.contains(r.id) || pending[r.id]?.isEmpty == false {
       return paused ? "Paused" : "Pending"
@@ -288,7 +299,41 @@ private func freeSpace() -> Int64 {
     full.formUnion(config.routes.map(\.id))
     photosRest = [:]
     paused = false
+    released = []
     refresh()
+  }
+  var ejectable: Bool { !released.isEmpty || volumes.contains { drive($0.id) != nil } }
+  /// Lets go of every registered drive so Finder can eject it. Syncing resumes on reconnect.
+  func toggleEject() {
+    guard released.isEmpty else {
+      released = []
+      refresh()
+      return
+    }
+    released = volumes.filter { drive($0.id) != nil }
+    openers = [:]
+    volumes.removeAll { drive($0.id) != nil }
+    library.update(config, volumes)
+    page = 1
+    if QLPreviewPanel.sharedPreviewPanelExists() { QLPreviewPanel.shared().close() }
+    jobs.values.forEach { $0.cancel() }
+    removing?.cancel()
+    Task {
+      while !released.isEmpty {
+        if jobs.isEmpty && removing == nil {
+          let held = released
+          let found = await Task.detached { held.map { ($0.id, $0.openers()) } }.value
+          if !found.contains(where: { $0.1.contains(getpid()) }) {
+            // Finder closes its own windows when it ejects.
+            openers = Dictionary(uniqueKeysWithValues: found).mapValues {
+              Set($0.map(Volume.processName)).subtracting(["Finder"]).sorted()
+            }
+            if openers.values.allSatisfy(\.isEmpty) { return }
+          }
+        }
+        try? await Task.sleep(for: .seconds(1))
+      }
+    }
   }
   /// Stops at the next chunk. Partial copies stay on the drive and resume from there.
   func togglePause() {

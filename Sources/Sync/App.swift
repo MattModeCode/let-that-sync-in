@@ -19,14 +19,19 @@ struct QuickMenu: View {
   @ObservedObject var m: Model
   var body: some View {
     Text("\(m.meters.count) active · \(m.issues.count) issues")
-    Button("Open dashboard") {
-      open(id: "dashboard")
-      NSApp.activate(ignoringOtherApps: true)
-    }
+    Button("Open dashboard") { dashboard() }
     Button("Sync now") { m.sync() }
     Button(m.paused ? "Resume syncing" : "Pause syncing") { m.togglePause() }
+    Button(m.released.isEmpty ? "Prepare to eject" : "Use drives again") {
+      if m.released.isEmpty { dashboard() }
+      m.toggleEject()
+    }.disabled(!m.ejectable)
     Divider()
     Button("Quit") { NSApp.terminate(nil) }
+  }
+  func dashboard() {
+    open(id: "dashboard")
+    NSApp.activate(ignoringOtherApps: true)
   }
 }
 struct Tide: View {
@@ -97,6 +102,15 @@ struct Dashboard: View {
             m.paused ? "Resume" : "Pause", systemImage: m.paused ? "play.fill" : "pause.fill"
           ) { m.togglePause() }
           .help(m.paused ? "Continue where syncing stopped" : "Stop copying now and resume later")
+          Button(
+            m.released.isEmpty ? "Prepare to eject" : "Use drives again",
+            systemImage: m.released.isEmpty ? "eject.fill" : "externaldrive.fill"
+          ) { m.toggleEject() }
+          .disabled(!m.ejectable)
+          .help(
+            m.released.isEmpty
+              ? "Stop everything using your drives so Finder can eject them"
+              : "Start syncing to the drives that are still connected")
           Button("Sync now", systemImage: "arrow.triangle.2.circlepath") { m.sync() }
             .keyboardShortcut("r").buttonStyle(.borderedProminent)
         }
@@ -209,6 +223,24 @@ struct Dashboard: View {
             HStack {
               Button("Add folder") { pick(v, false) }
               Button("Add Photos") { pick(v, true) }
+            }
+          } else if m.released.contains(where: { $0.id == d.id }) {
+            if let apps = m.openers[d.id] {
+              if apps.isEmpty {
+                Label("Stopped. Eject this drive in Finder.", systemImage: "checkmark.circle.fill")
+                  .foregroundStyle(.green)
+              } else {
+                Label(
+                  "This app has stopped, but the drive is still open in "
+                    + apps.formatted(.list(type: .and)) + ". Close it there before ejecting.",
+                  systemImage: "exclamationmark.triangle.fill"
+                ).foregroundStyle(.orange)
+              }
+            } else {
+              HStack {
+                ProgressView().controlSize(.small)
+                Text("Stopping. Keep the drive connected.")
+              }
             }
           } else {
             Text("Disconnected").foregroundStyle(.secondary)
