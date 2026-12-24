@@ -10,7 +10,7 @@ enum PhotoEngine {
     let errorDescription: String?
     init(_ message: String) { errorDescription = message }
   }
-  private struct Entry: Codable, Equatable {
+  struct Entry: Codable, Equatable {
     var size: Int64
     var date: Date
     var inode: UInt64
@@ -79,7 +79,7 @@ enum PhotoEngine {
       cursor.deleteLastPathComponent()
     }
   }
-  private static func inventory(_ library: URL) throws -> [String: Entry] {
+  static func inventory(_ library: URL) throws -> [String: Entry] {
     var problem: Error?
     guard
       let list = fm.enumerator(
@@ -203,9 +203,18 @@ enum PhotoEngine {
     try safe(file, folder)
     guard fm.fileExists(atPath: file.path) else { return false }
     let current = try fingerprint(file)
-    if stamp == current { return true }
+    // Stamps saved by 0.1.x start with the device number.
+    if let stamp, stamp == current || stamp.hasSuffix(":" + current) { return true }
     guard try digest(file) == hash else { return false }
     return try fingerprint(file) == current
+  }
+  private static func allIntact(
+    _ hashes: [String: String], _ stamps: [String: String]?, in folder: URL
+  ) -> Bool {
+    parallelMap(Array(hashes)) { path, sha in
+      (try? intact(folder.appendingPathComponent(path), in: folder, stamp: stamps?[path], hash: sha))
+        == true
+    }.allSatisfy { $0 }
   }
   private static func movie(_ source: URL, _ target: URL) async throws {
     let asset = AVURLAsset(url: source)
@@ -228,7 +237,7 @@ enum PhotoEngine {
     throw Failure("MP4 export failed. The original is preserved.")
   }
   private static func export(
-    _ asset: PHAsset, _ media: URL, _ root: URL, _ seeds: [String: URL],
+    _ asset: PHAsset, _ media: URL, _ root: URL, _ seeds: [String: Seed],
     _ valid: @escaping () -> Bool,
     _ progress: @escaping (String, Int64) -> Void
   ) async throws -> Item {
@@ -269,17 +278,20 @@ enum PhotoEngine {
         "\(index+1)-" + (rendered ? "Edited-" : "") + filename)
       try safe(url, root)
       let sha = try await stream(r, nil, valid, progress)
-      if let localCopy = seeds[sha] {
-        try safe(localCopy, root)
-        if clonefile(localCopy.path, url.path, UInt32(CLONE_NOFOLLOW)) != 0 {
+      var cloned = false
+      if let seed = seeds[sha] {
+        try safe(seed.url, root)
+        if clonefile(seed.url.path, url.path, UInt32(CLONE_NOFOLLOW)) != 0 {
           throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
+        // The clone shares blocks that were verified under this stamp.
+        cloned = try fingerprint(seed.url) == seed.stamp
       } else {
         guard try await stream(r, url, valid, progress) == sha else {
           throw Failure("Photo changed during export.")
         }
       }
-      guard try digest(url) == sha else { throw Failure("Photo verification failed.") }
+      guard try cloned || digest(url) == sha else { throw Failure("Photo verification failed.") }
       let size = try fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber
       item.bytes += size?.int64Value ?? 0
       progress("Verifying", size?.int64Value ?? 0)
@@ -360,6 +372,94 @@ enum PhotoEngine {
     item.hashes[relative(sidecar)] = hash(data)
     return item
   }
+  struct Seed { let url: URL, stamp: String }
+  struct Copy: Codable { var file: Entry, sha: String, stamp: String }
+  /// macOS edits the library's own databases in the background, so an attempt often has to be
+  /// repeated. Every finished file is recorded beside the snapshot and skipped the next time.
+  static func mirror(
+    _ library: URL, _ files: [String: Entry], to target: URL, seed: URL, root: URL, width: Int,
+    trusted: @escaping (String) -> (String, String?)?, valid: @escaping () -> Bool,
+    progress: @escaping (String, Int64) -> Void
+  ) async throws -> [String: Copy] {
+    struct Line: Codable { var path: String, copy: Copy }
+    let base = target.deletingLastPathComponent()
+    let log = base.appendingPathComponent("verified.ndjson")
+    try safe(log, root)
+    var recorded = [String: Copy]()
+    if let data = try? Data(contentsOf: log) {
+      let decoder = JSONDecoder()
+      for part in data.split(separator: 10) {
+        if let line = try? decoder.decode(Line.self, from: Data(part)) {
+          recorded[line.path] = line.copy
+        }
+      }
+    } else {
+      try Data().write(to: log, options: .withoutOverwriting)
+    }
+    let output = try FileHandle(forWritingTo: log)
+    defer { try? output.close() }
+    try output.seekToEnd()
+    try output.write(contentsOf: Data([10]))
+    // Set aside items the library no longer has. Nothing on the drive is deleted.
+    let aside = base.appendingPathComponent("Removed/" + UUID().uuidString)
+    if let list = fm.enumerator(at: target, includingPropertiesForKeys: nil) {
+      while let url = list.nextObject() as? URL {
+        guard files[String(url.path.dropFirst(target.path.count + 1))] == nil else { continue }
+        try check(valid)
+        try safe(url, root)
+        try safe(aside, root)
+        list.skipDescendants()
+        try fm.createDirectory(at: aside, withIntermediateDirectories: true)
+        try fm.moveItem(
+          at: url, to: aside.appendingPathComponent(UUID().uuidString + "-" + url.lastPathComponent)
+        )
+      }
+    }
+    for (path, file) in files.sorted(by: { $0.key < $1.key }) where file.directory {
+      let folder = target.appendingPathComponent(path)
+      try safe(folder, root)
+      try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+      progress("Done", 1)
+    }
+    let regular = files.filter { !$0.value.directory }.map { ($0.key, $0.value) }
+    let done = recorded
+    let kept = parallelMap(regular) { path, file in
+      done[path]?.file == file
+        && (try? fingerprint(target.appendingPathComponent(path))) == done[path]?.stamp
+    }
+    var result = [String: Copy]()
+    for ((path, _), kept) in zip(regular, kept) where kept {
+      result[path] = done[path]
+      progress("Done", 1)
+    }
+    let encoder = JSONEncoder()
+    try await forEachParallel(zip(regular, kept).filter { !$0.1 }.map(\.0), width: width) {
+      path, file -> Line in
+      try check(valid)
+      defer { progress("Done", 1) }
+      let destination = target.appendingPathComponent(path)
+      let saved = seed.appendingPathComponent(path)
+      try safe(destination, root)
+      try safe(saved, root)
+      let cloned = clonefile(saved.path, destination.path, UInt32(CLONE_NOFOLLOW)) == 0
+      let sha: String
+      if cloned, let (hash, stamp) = trusted(path),
+        try intact(saved, in: seed, stamp: stamp, hash: hash)
+      {
+        sha = hash
+      } else {
+        sha = try Transfer.copy(
+          library.appendingPathComponent(path), to: destination, root: base, valid: valid,
+          progress: progress)
+      }
+      return Line(
+        path: path, copy: Copy(file: file, sha: sha, stamp: try fingerprint(destination)))
+    } receive: { line in
+      result[line.path] = line.copy
+      try output.write(contentsOf: encoder.encode(line) + Data([10]))
+    }
+    return result
+  }
   private static func token() throws -> Data {
     try NSKeyedArchiver.archivedData(
       withRootObject: PHPhotoLibrary.shared().currentChangeToken, requiringSecureCoding: true)
@@ -420,8 +520,8 @@ enum PhotoEngine {
     try f.close()
   }
   static func sync(
-    library: URL, media: URL, archive: URL, root: URL, valid: @escaping () -> Bool,
-    progress: @escaping (String, Int64) -> Void,
+    library: URL, media: URL, archive: URL, root: URL, width: Int,
+    valid: @escaping () -> Bool, progress: @escaping (String, Int64) -> Void,
     report: @escaping (String, URL, Int64, String) throws -> Void
   ) async throws {
     try await access()
@@ -441,18 +541,8 @@ enum PhotoEngine {
     let anchor = key(library, media, root)
     let old = try previous(anchor, root)
     if let old, try current(old.token), fm.fileExists(atPath: snapshot(old.generation, root).path),
-      try old.hashes.allSatisfy({ path, sha in
-        let archive = snapshot(old.generation, root)
-        return try intact(
-          archive.appendingPathComponent(path), in: archive, stamp: old.recoveryStamps?[path],
-          hash: sha)
-      }),
-      try old.items.values.allSatisfy({ item in
-        try item.hashes.allSatisfy { path, sha in
-          try intact(
-            media.appendingPathComponent(path), in: media, stamp: item.stamps?[path], hash: sha)
-        }
-      })
+      allIntact(old.hashes, old.recoveryStamps, in: snapshot(old.generation, root)),
+      old.items.values.allSatisfy({ allIntact($0.hashes, $0.stamps, in: media) })
     {
       for (id, item) in old.items {
         try report(
@@ -479,18 +569,16 @@ enum PhotoEngine {
     try safe(target, root)
     let journal = target.deletingLastPathComponent().appendingPathComponent("inventory.json")
     try safe(journal, root)
-    if fm.fileExists(atPath: journal.path) {
-      let prior = try JSONDecoder().decode([String: Entry].self, from: Data(contentsOf: journal))
-      if Set(prior.keys) != Set(before.keys) {
-        UserDefaults.standard.removeObject(forKey: checkpoint)
-        throw Failure("Photos changed since interruption. Retry to start a new generation.")
-      }
-    }
     var manifest = Manifest(
       generation: generation, token: start, files: before, hashes: [:], items: [:])
     var estimated: Int64 = 0
-    for (path, file) in before where !file.directory {
-      if !fm.fileExists(atPath: seed.appendingPathComponent(path).path) { estimated += file.size }
+    let files = Array(before)
+    let missing = parallelMap(files) { path, _ in
+      !fm.fileExists(atPath: seed.appendingPathComponent(path).path)
+        && !fm.fileExists(atPath: target.appendingPathComponent(path).path)
+    }
+    for ((path, file), missing) in zip(files, missing) where !file.directory {
+      if missing { estimated += file.size }
       if ["mov", "avi", "m4v", "mts"].contains((path as NSString).pathExtension.lowercased()),
         path.hasPrefix("originals/"), old == nil
       {
@@ -500,45 +588,31 @@ enum PhotoEngine {
     try space(root, estimated)
     try check(active)
     try fm.createDirectory(at: target, withIntermediateDirectories: true)
-    if !fm.fileExists(atPath: journal.path) {
-      try JSONEncoder().encode(before).write(to: journal, options: .withoutOverwriting)
-    }
+    try JSONEncoder().encode(before).write(to: journal, options: .atomic)
     progress("Count", Int64(before.count + assets.count))
     let generationRoot = target.deletingLastPathComponent()
-    for (path, file) in before {
-      try check(active)
-      let source = library.appendingPathComponent(path)
-      let destination = target.appendingPathComponent(path)
-      let saved = seed.appendingPathComponent(path)
-      try safe(destination, root)
-      defer { progress("Done", 1) }
-      if file.directory {
-        try fm.createDirectory(at: destination, withIntermediateDirectories: true)
-        continue
-      }
-      try fm.createDirectory(
-        at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-      try safe(saved, root)
-      if clonefile(saved.path, destination.path, UInt32(CLONE_NOFOLLOW)) == 0,
-        old?.files[path] == file, let sha = old?.hashes[path],
-        try digest(destination) == sha
-      {
-        manifest.hashes[path] = sha
-      } else {
-        manifest.hashes[path] = try Transfer.copy(
-          source, to: destination, root: generationRoot, valid: active, progress: progress)
-      }
-    }
+    let mirrored = try await mirror(
+      library, before, to: target, seed: seed, root: root, width: width,
+      trusted: { path in
+        guard let old, old.files[path] == before[path], let sha = old.hashes[path] else {
+          return nil
+        }
+        return (sha, old.recoveryStamps?[path])
+      }, valid: active, progress: progress)
+    manifest.hashes = mirrored.mapValues(\.sha)
     try check(active)
     guard try inventory(library) == before, Set(try inventory(target).keys) == Set(before.keys),
       try current(start)
     else { throw Failure("Photos changed during backup. Retry when idle.") }
-    var seeds = [String: URL]()
-    for (filename, sha) in manifest.hashes { seeds[sha] = target.appendingPathComponent(filename) }
+    var seeds = [String: Seed]()
+    for (filename, copy) in mirrored {
+      seeds[copy.sha] = Seed(url: target.appendingPathComponent(filename), stamp: copy.stamp)
+    }
     let partial = generationRoot.appendingPathComponent("exports")
     try safe(partial, root)
     try fm.createDirectory(at: partial, withIntermediateDirectories: true)
-    for index in 0..<assets.count {
+    try await forEachParallel(Array(0..<assets.count), width: min(width, 4)) {
+      index -> (String, Item) in
       defer { progress("Done", 1) }
       try check(active)
       let asset = assets.object(at: index)
@@ -555,30 +629,32 @@ enum PhotoEngine {
           == previous.hashes[sidecar],
         try previous.hashes.allSatisfy({ path, sha in
           let file = media.appendingPathComponent(path)
-          return try intact(
-            file, in: media, stamp: partialItem == nil ? previous.stamps?[path] : nil, hash: sha)
+          return try intact(file, in: media, stamp: previous.stamps?[path], hash: sha)
         })
       {
-        manifest.items[id] = previous
-      } else {
-        try space(root, 0)
-        var item = try await export(asset, media, root, seeds, active, progress)
-        item.stamps = try Dictionary(
-          uniqueKeysWithValues: item.hashes.keys.map { path in
-            (path, try fingerprint(media.appendingPathComponent(path)))
-          })
-        try JSONEncoder().encode(item).write(to: resume, options: .atomic)
-        manifest.items[id] = item
+        return (id, previous)
       }
+      try space(root, 0)
+      var item = try await export(asset, media, root, seeds, active, progress)
+      item.stamps = try Dictionary(
+        uniqueKeysWithValues: item.hashes.keys.map { path in
+          let file = media.appendingPathComponent(path)
+          // Resuming trusts these stamps, so the data must reach the disk before the record does.
+          let handle = try FileHandle(forReadingFrom: file)
+          defer { try? handle.close() }
+          try handle.synchronize()
+          return (path, try fingerprint(file))
+        })
+      try JSONEncoder().encode(item).write(to: resume, options: .atomic)
+      return (id, item)
+    } receive: {
+      manifest.items[$0.0] = $0.1
     }
     try check(active)
     guard try current(start), try inventory(library) == before else {
       throw Failure("Photos changed. Retry to complete verification.")
     }
-    manifest.recoveryStamps = try Dictionary(
-      uniqueKeysWithValues: manifest.hashes.keys.map { path in
-        (path, try fingerprint(target.appendingPathComponent(path)))
-      })
+    manifest.recoveryStamps = mirrored.mapValues(\.stamp)
     let data = try JSONEncoder().encode(manifest)
     let sha = hash(data)
     let destination = store(root).appendingPathComponent(sha + ".json")
@@ -595,7 +671,8 @@ enum PhotoEngine {
   }
 
   static func remove(
-    ids: [String], library: URL, media: URL, archive: URL, root: URL, valid: @escaping () -> Bool
+    ids: [String], library: URL, media: URL, archive: URL, root: URL, verifyOnly: Bool = false,
+    valid: @escaping () -> Bool
   ) async throws {
     try await access()
     try await requireSystemLibrary(library)
@@ -644,28 +721,31 @@ enum PhotoEngine {
       archive: archived, hashes: manifest.hashes, active: active,
       unchanged: { try current(manifest.token) }
     ) {
+      if verifyOnly { return }
       try await PHPhotoLibrary.shared().performChanges {
         guard active() else { return }
         PHAssetChangeRequest.deleteAssets(assets)
       }
     }
-    guard PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil).count == 0 else {
+    guard verifyOnly || PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil).count == 0
+    else {
       throw Failure("Removal was interrupted. Review the remaining items in Photos.")
     }
   }
 
   static func finishRemoval(
-    archive: URL, hashes: [String: String], active: () -> Bool,
+    archive: URL, hashes: [String: String], active: @escaping () -> Bool,
     unchanged: () throws -> Bool, remove: () async throws -> Void
   ) async throws {
     guard !hashes.isEmpty else { throw Failure("Missing recovery archive.") }
-    for (path, sha) in hashes {
+    try await forEachParallel(Array(hashes), width: 4) { path, sha in
       try check(active)
       let file = archive.appendingPathComponent(path)
       try safe(file, archive)
       guard try digest(file) == sha else {
         throw Failure("Recovery archive changed. Cleanup cancelled.")
       }
+    } receive: {
     }
     guard try unchanged() else {
       throw Failure("Photos changed during verification. Cleanup cancelled.")

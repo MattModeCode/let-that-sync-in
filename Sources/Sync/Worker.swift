@@ -24,7 +24,7 @@ struct Work {
       let start = Date()
       try await PhotoEngine.sync(
         library: r.url, media: base, archive: v.root.appending(path: r.archive), root: v.root,
-        valid: { valid }, progress: progress
+        width: v.ssd ? 8 : 4, valid: { valid }, progress: progress
       ) { id, url, size, hash in
         guard let dest = try? relative(url, v.root) else { return }
         let prior = try db.rows("WHERE route=? AND path=?", [r.id, id]).first
@@ -39,15 +39,18 @@ struct Work {
         [r.id, String(start.timeIntervalSince1970)])
       return
     }
-    var queue = [(URL, Entry)]()
     var errors = [String]()
     var seen = Set<String>()
-    let keys: Set<URLResourceKey> = [
-      .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .isPackageKey,
-    ]
+    var gone = [String]()
+    var found = [(url: URL, path: String, bytes: Int64, sig: String)]()
+    var known: [String: Entry]?
+    if paths == nil || paths!.count > 100 {
+      known = Dictionary(
+        uniqueKeysWithValues: try db.rows("WHERE route=?", [r.id]).map { ($0.path, $0) })
+    }
     func visit(_ u: URL) throws -> Bool {
-      guard valid else { throw CancellationError() }
-      let k = try u.resourceValues(forKeys: keys)
+      guard !Task.isCancelled else { throw CancellationError() }
+      let info = try inspect(u.path)
       if !v.encrypted && requiresProtection(u.path) {
         errors.append("Encryption required for " + u.lastPathComponent)
         return false
@@ -56,22 +59,9 @@ struct Work {
         errors.append("Set up Photos separately for " + u.lastPathComponent)
         return false
       }
-      if k.isDirectory == true && k.isSymbolicLink != true { return true }
+      if info.st_mode & S_IFMT == S_IFDIR { return true }
       let path = try relative(u, r.url)
-      guard seen.insert(path).inserted else { return false }
-      let dst = base.appending(path: path)
-      let sig = try fingerprint(u)
-      if let old = try db.rows("WHERE route=? AND path=?", [r.id, path]).first,
-        old.status == "Verified",
-        let ds = try? fingerprint(dst), old.stamp == sig + "|" + ds
-      {
-        return false
-      }
-      let e = Entry(
-        route: r.id, path: path, dest: r.target + "/" + path, stamp: sig, hash: "",
-        bytes: Int64(k.fileSize ?? 0), date: Date(), status: "Pending")
-      try db.put(e)
-      queue.append((u, e))
+      if seen.insert(path).inserted { found.append((u, path, info.st_size, fingerprint(info))) }
       return false
     }
     for p in Set(paths ?? [r.source]) {
@@ -82,16 +72,13 @@ struct Work {
           == u.deletingLastPathComponent().path
       else { continue }
       if !fm.fileExists(atPath: p), p != r.source {
-        let key = String(p.dropFirst(r.source.count + 1))
-        try db.run(
-          "UPDATE files SET status='Archived' WHERE route=? AND (path=? OR instr(path,?||'/')=1)",
-          [r.id, key, key])
+        gone.append(String(p.dropFirst(r.source.count + 1)))
         continue
       }
       if try visit(u) {
         guard
           let it = fm.enumerator(
-            at: u, includingPropertiesForKeys: Array(keys),
+            at: u, includingPropertiesForKeys: nil,
             errorHandler: { _, error in
               errors.append(error.localizedDescription)
               return true
@@ -104,23 +91,56 @@ struct Work {
         }
       }
     }
+    // Compare with the drive's directory entries all at once. Contents are read only on a mismatch.
+    let current = parallelMap(found) { f in
+      let old =
+        known.map { $0[f.path] }
+        ?? (try? db.rows("WHERE route=? AND path=?", [r.id, f.path]))?.first
+      guard let old, old.status == "Verified", old.stamp.hasPrefix(f.sig + "|"),
+        let copy = try? fingerprint(base.appending(path: f.path))
+      else { return false }
+      return old.stamp == f.sig + "|" + copy
+    }
+    guard valid else { throw CancellationError() }
+    let queue = zip(found, current).filter { !$0.1 }.map { f, _ in
+      (
+        f.url,
+        Entry(
+          route: r.id, path: f.path, dest: r.target + "/" + f.path, stamp: f.sig, hash: "",
+          bytes: f.bytes, date: Date(), status: "Pending")
+      )
+    }
     if paths == nil && errors.isEmpty {
-      for e in try db.rows("WHERE route=? AND status!='Archived'", [r.id])
-      where !seen.contains(e.path) {
-        try db.run("UPDATE files SET status='Archived' WHERE route=? AND path=?", [r.id, e.path])
+      gone += (known ?? [:]).values.filter { $0.status != "Archived" && !seen.contains($0.path) }
+        .map(\.path)
+    }
+    try db.transaction {
+      // "0" follows "/", so this range is every path inside the folder and can use the index.
+      for key in gone {
+        try db.run(
+          "UPDATE files SET status='Archived' WHERE route=? AND (path=? OR (path>? AND path<?))",
+          [r.id, key, key + "/", key + "0"])
+      }
+      for item in queue { try db.put(item.1) }
+    }
+    let bytes = queue.reduce(0) { $0 + $1.1.bytes }
+    progress("Total", bytes)
+    progress("Count", Int64(queue.count))
+    let free = Int64(
+      try v.root.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity ?? 0
+    )
+    if !queue.isEmpty, free < 128 << 20 {
+      let needed = queue.reduce(Int64(0)) { total, item in
+        fm.fileExists(atPath: v.root.appending(path: item.1.dest).path)
+          ? total : total + item.1.bytes
+      }
+      if free < needed || free < 8 << 20 {
+        throw Problem("Low space. Free space on the drive and retry.")
       }
     }
-    progress("Total", queue.reduce(0) { $0 + $1.1.bytes })
-    progress("Count", Int64(queue.count))
-    let needed = queue.reduce(Int64(0)) { total, item in
-      fm.fileExists(atPath: v.root.appending(path: item.1.dest).path) ? total : total + item.1.bytes
-    }
-    let free =
-      try v.root.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity ?? 0
-    if !queue.isEmpty && (Int64(free) < min(needed, Int64(128 << 20)) || free < (8 << 20)) {
-      throw Problem("Low space. Free space on the drive and retry.")
-    }
-    let width = v.ssd ? (queue.count > 100 ? 4 : 2) : 1
+    // Hard disks gain from overlapping small files, but large ones would only fight over the head.
+    let small = !queue.isEmpty && bytes / Int64(queue.count) < 16 << 20
+    let width = v.ssd ? (small ? 8 : 4) : (small ? 4 : 1)
     try await withThrowingTaskGroup(of: String?.self) { group in
       func receive() async throws {
         if let error = try await group.next() ?? nil { errors.append(error) }
@@ -154,7 +174,7 @@ struct Work {
             progress("Done", 1)
             return nil
           } catch {
-            e.status = "Failed · " + error.localizedDescription
+            e.status = valid ? "Failed · " + error.localizedDescription : "Pending"
             try db.put(e)
             return e.path + " · " + error.localizedDescription
           }
@@ -162,6 +182,7 @@ struct Work {
       }
       for try await message in group { if let message { errors.append(message) } }
     }
+    guard valid else { throw CancellationError() }
     if let first = errors.first { throw Problem("\(errors.count) issues · " + first) }
   }
 }

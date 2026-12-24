@@ -45,7 +45,8 @@ final class TransferTests: XCTestCase {
     XCTAssertEqual(copied, 1 << 20)
     try Data(repeating: 42, count: 5 << 20).write(to: dest)
     XCTAssertFalse(try Transfer.matches(source, dest, hash: hash))
-    XCTAssertThrowsError(try Transfer.trash(source, backup: dest, hash: hash))
+    XCTAssertThrowsError(
+      try Transfer.remove(source, backups: [dest], hash: hash, permanently: true))
     XCTAssertTrue(fm.fileExists(atPath: source.path))
   }
   func testCopyDanglingLinkAsLink() throws {
@@ -104,5 +105,22 @@ extension TransferTests {
     XCTAssertTrue(try Transfer.matches(source, dest, hash: hash))
     try attribute(dest, tag, "modified")
     XCTAssertFalse(try Transfer.matches(source, dest, hash: hash))
+  }
+}
+
+extension TransferTests {
+  func testParallelFirstCopiesToANewDrive() throws {
+    for round in 0..<60 {
+      let drive = base.appendingPathComponent("drive-\(round)")
+      try fm.createDirectory(at: drive, withIntermediateDirectories: false)
+      let source = source
+      let problems = parallelMap(Array(0..<16)) { i -> String? in
+        do {
+          _ = try Transfer.copy(source, to: drive.appendingPathComponent("a/\(i)"), root: drive)
+          return nil
+        } catch { return "\(error)" }
+      }
+      XCTAssertEqual(problems.compactMap { $0 }, [])
+    }
   }
 }

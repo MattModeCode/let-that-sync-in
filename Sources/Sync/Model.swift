@@ -25,26 +25,56 @@ struct Meter {
     }
   }
 }
+/// Collects progress from the copy threads so the window redraws four times a second, not per chunk.
+final class Tally: @unchecked Sendable {
+  private let lock = NSLock()
+  private var sums = [String: Int64](), last = Date.distantPast
+  func add(_ name: String, _ n: Int64) -> [String: Int64]? {
+    lock.lock()
+    defer { lock.unlock() }
+    sums[name, default: 0] += n
+    guard Date().timeIntervalSince(last) > 0.25 || name == "Count" else { return nil }
+    last = Date()
+    defer { sums = [:] }
+    return sums
+  }
+}
+struct Removal {
+  var total: Int, bytes: Int64 = 0, removed = 0, kept = [(name: String, reason: String)]()
+  var finished = false, free: Int64 = 0, photos = false, permanent = true
+  var done: Int { removed + kept.count }
+}
+private func freeSpace() -> Int64 {
+  var info = statfs()
+  return statfs(fm.homeDirectoryForCurrentUser.path, &info) == 0
+    ? Int64(info.f_bavail) * Int64(info.f_bsize) : 0
+}
 @MainActor final class Model: ObservableObject {
   @Published var config = Settings()
   @Published var volumes = [Volume]()
-  @Published var entries = [Entry]()
   @Published var issues = [String: String]()
   @Published var meters = [String: Meter]()
   @Published var notice = ""
   @Published var busy = false
   @Published var paused = false
-  @Published var search = ""
   @Published var page = 0
   @Published var login = SMAppService.mainApp.status == .enabled
-  @Published var scope: String?
-  @Published var copies = [String: [Entry]]()
+  @Published var removal: Removal?
+  let library = Library()
   @Published var summaries = [String: String]()
   private var db: Catalog!, watchers = [String: Changes](), jobs = [String: Task<Void, Never>]()
   private var pending = [String: Set<String>](), cursor = [String: UInt64](), full = Set<String>(),
     discovering = false
+  private var photosRest = [String: Date](), generation = 0, removing: Task<Void, Never>?
+  private var activity: NSObjectProtocol?
   private var file: URL { support.appending(path: "Settings.json") }
   init() {
+    // The default of 256 open files is easily reached, and a failed open looks like a lost drive.
+    var limit = rlimit()
+    if getrlimit(RLIMIT_NOFILE, &limit) == 0 {
+      limit.rlim_cur = min(8192, limit.rlim_max)
+      setrlimit(RLIMIT_NOFILE, &limit)
+    }
     do {
       try fm.createDirectory(
         at: support, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -126,13 +156,13 @@ struct Meter {
   }
   func reload() {
     guard let db else { return }
-    let q = search
-    let filter = scope
     let routes = config.routes
-    let cleanup = page == 4
+    library.update(config, volumes)
+    generation += 1
+    let current = generation
     Task {
       do {
-        let result = try await Task.detached { () throws -> ([Entry], [String: String]) in
+        let result = try await Task.detached { () throws -> ([Item], [String: String]) in
           var summary = [String: String]()
           for r in routes {
             try db.run(
@@ -146,21 +176,11 @@ struct Meter {
               }
             }
           }
-          let ids = routes.filter { filter == nil || $0.source == filter }.map(\.id)
-          let placeholders = ids.map { _ in "?" }.joined(separator: ",")
-          let limit = cleanup ? "" : " LIMIT 1000"
-          return (
-            try db.rows(
-              "WHERE instr(lower(dest),lower(?))>0 AND route IN (" + placeholders
-                + ") ORDER BY date DESC" + limit, [q] + ids), summary
-          )
+          return (Library.build(try db.rows(), routes), summary)
         }.value
-        if search == q && scope == filter && (page == 4) == cleanup {
-          entries = result.0
+        if generation == current {
+          library.items = result.0
           summaries = result.1
-          copies = Dictionary(
-            grouping: entries.filter { $0.status == "Verified" },
-            by: { (route($0.route)?.source ?? "") + "/" + $0.path })
         }
       } catch { notice = error.localizedDescription }
     }
@@ -171,6 +191,7 @@ struct Meter {
     Task {
       volumes = await Task.detached { Volume.discover() }.value
       discovering = false
+      library.update(config, volumes)
       for r in config.routes {
         if Date().timeIntervalSince1970 - UserDefaults.standard.double(forKey: "scan" + r.id)
           > 86400 || issues[r.id] != nil || watchers[r.id] == nil
@@ -182,14 +203,17 @@ struct Meter {
     }
   }
   func pump() {
-    guard !busy, !paused else { return }
+    guard !busy, !paused, removing == nil else { return }
     for r in config.routes {
       guard jobs[r.id] == nil, let v = volume(r.drive), let d = drive(r.drive),
         let db,
         !config.routes.contains(where: {
-          jobs[$0.id] != nil
-            && (volume($0.drive)?.physical == v.physical || ($0.photos && r.photos))
-        })
+          // A long Photos backup must not hold up the ordinary folders on the same disk.
+          jobs[$0.id] != nil && $0.photos == r.photos
+            && (r.photos || volume($0.drive)?.physical == v.physical)
+        }),
+        // macOS touches the Photos library constantly, so let it settle between attempts.
+        !r.photos || Date() > photosRest[r.id] ?? .distantPast
       else { continue }
       let paths = Array(pending.removeValue(forKey: r.id) ?? [])
       let scan = full.remove(r.id) != nil || (!paths.isEmpty && issues[r.id] != nil)
@@ -197,9 +221,19 @@ struct Meter {
       let token = cursor[r.id] ?? 0
       meters[r.id] = Meter()
       issues[r.id] = nil
+      if activity == nil {
+        activity = ProcessInfo.processInfo.beginActivity(
+          options: .userInitiatedAllowingIdleSystemSleep, reason: "Backing up files")
+      }
+      let tally = Tally()
       jobs[r.id] = Task {
         let work = Work(route: r, drive: d, volume: v, db: db) { [weak self] phase, n in
-          Task { @MainActor in self?.meters[r.id]?.add(phase, n) }
+          guard let sums = tally.add(phase, n) else { return }
+          Task { @MainActor in
+            guard var meter = self?.meters[r.id] else { return }
+            for (name, n) in sums { meter.add(name, n) }
+            self?.meters[r.id] = meter
+          }
         }
         do {
           try await work.run(scan ? nil : paths)
@@ -217,19 +251,33 @@ struct Meter {
             UserDefaults.standard.set(max(peak, rate), forKey: key)
           }
         } catch {
-          issues[r.id] = error.localizedDescription
+          if Task.isCancelled {
+            full.insert(r.id)
+          } else {
+            issues[r.id] =
+              error is CancellationError
+              ? "Drive disconnected during sync" : error.localizedDescription
+          }
           UserDefaults.standard.removeObject(forKey: r.id)
         }
+        if r.photos { photosRest[r.id] = Date().addingTimeInterval(300) }
         jobs[r.id] = nil
         meters[r.id] = nil
         reload()
+        pump()
+        if jobs.isEmpty, let activity {
+          ProcessInfo.processInfo.endActivity(activity)
+          self.activity = nil
+        }
       }
     }
   }
   func status(_ r: Route) -> String {
     if let m = meters[r.id] { return m.phase }
     if let issue = issues[r.id] { return issue }
-    if full.contains(r.id) || pending[r.id]?.isEmpty == false { return "Pending" }
+    if full.contains(r.id) || pending[r.id]?.isEmpty == false {
+      return paused ? "Paused" : "Pending"
+    }
     if volume(r.drive) == nil { return "Offline" }
     if let d = drive(r.drive), volume(r.drive)?.valid(d.marker) != true {
       return "Check drive identity"
@@ -238,8 +286,19 @@ struct Meter {
   }
   func sync() {
     full.formUnion(config.routes.map(\.id))
+    photosRest = [:]
     paused = false
     refresh()
+  }
+  /// Stops at the next chunk. Partial copies stay on the drive and resume from there.
+  func togglePause() {
+    paused.toggle()
+    if paused {
+      jobs.values.forEach { $0.cancel() }
+    } else {
+      photosRest = [:]
+      pump()
+    }
   }
   func addDrive(_ v: Volume) throws {
     let marker = try v.register()
@@ -270,48 +329,146 @@ struct Meter {
     next.routes.append(r)
     try save(next)
   }
-  func clean(_ selected: [Entry]) {
-    guard !busy, meters.isEmpty else {
-      notice = "Wait for active transfers to finish."
+  func clean(_ selected: [Item], on required: Set<String>, permanently: Bool) {
+    let active = config.routes.filter { jobs[$0.id] != nil }
+    guard removing == nil, !selected.isEmpty else { return }
+    guard
+      !active.contains(where: { r in
+        selected.contains { $0.id.hasPrefix(r.source + "/") }
+      })
+    else {
+      notice = "These folders are still syncing. Wait for them to finish, or pause syncing first."
       return
     }
-    busy = true
-    let mapping = config.routes
-    let drives = config.drives
-    let online = volumes
-    Task {
-      defer {
-        busy = false
-        sync()
+    let chosen = config.drives.filter { required.contains($0.id) }
+    let targets = chosen.compactMap { d in volume(d.id).map { (drive: d, volume: $0) } }
+    guard !chosen.isEmpty, targets.count == chosen.count, chosen.count == required.count else {
+      notice = "Connect every chosen drive first."
+      return
+    }
+    let routes = Dictionary(uniqueKeysWithValues: config.routes.map { ($0.id, $0) })
+    let files = selected.filter { !$0.photos }
+    let photos = selected.filter(\.photos)
+    let db = db!
+    removal = Removal(
+      total: selected.count, photos: !photos.isEmpty, permanent: permanently)
+    removing = Task {
+      let valid = {
+        !Task.isCancelled && targets.allSatisfy { $0.volume.valid($0.drive.marker) }
       }
-      do {
-        try await Task.detached {
-          for (key, items) in Dictionary(grouping: selected, by: \.route) {
-            guard let r = mapping.first(where: { $0.id == key }),
-              let d = drives.first(where: { $0.id == r.drive }),
-              let v = online.first(where: { $0.id == d.id }), v.valid(d.marker), !r.sensitive
-            else { throw Problem("Reconnect the verified drive. Sensitive folders are excluded.") }
-            if r.photos {
-              try await PhotoEngine.remove(
-                ids: items.map(\.path), library: r.url, media: v.root.appending(path: r.target),
-                archive: v.root.appending(path: r.archive), root: v.root,
-                valid: { v.valid(d.marker) })
-            } else {
-              for e in items {
-                let src = r.url.appending(path: e.path)
-                let dst = v.root.appending(path: e.dest)
-                guard ordinaryCleanupAllowed(src), src.resolvingSymlinksInPath().path == src.path,
-                  dst.resolvingSymlinksInPath().path == dst.path,
-                  try relative(src, r.url) == e.path, try relative(dst, v.root) == e.dest,
-                  try fingerprint(src) + "|" + fingerprint(dst) == e.stamp
-                else { throw Problem("File changed. Sync again.") }
-                try Transfer.trash(src, backup: dst, hash: e.hash, valid: { v.valid(d.marker) })
-              }
+      var shown = Date()
+      var state = removal!
+      @MainActor func record(_ item: Item, _ problem: String?) {
+        if let problem {
+          state.kept.append((item.name, problem))
+        } else {
+          state.removed += 1
+          state.bytes += item.bytes
+        }
+        if Date().timeIntervalSince(shown) > 0.2 {
+          shown = Date()
+          removal = state
+        }
+      }
+      let flushed = await Task.detached {
+        targets.compactMap { target -> String? in
+          do {
+            try Cleanup.flush(target.volume)
+            return nil
+          } catch { return error.localizedDescription }
+        }
+      }.value
+      if let problem = flushed.first {
+        removal = nil
+        removing = nil
+        notice = problem + ". Nothing was deleted."
+        return
+      }
+      // Never throws, so one bad file cannot stop the rest or hide what already happened.
+      try? await forEachParallel(files, width: 4) { item -> (Item, String?) in
+        do {
+          try Cleanup.remove(
+            item, targets: targets, routes: routes, permanently: permanently, valid: valid)
+          try? db.transaction {
+            for e in item.copies {
+              try db.run(
+                "UPDATE files SET status='Archived' WHERE route=? AND path=?", [e.route, e.path])
             }
           }
-        }.value
-        notice = "Removal requested. Space is reclaimed when Trash or Recently Deleted is emptied."
-      } catch { notice = error.localizedDescription }
+          return (item, nil)
+        } catch {
+          return (item, Task.isCancelled ? "Stopped before this file" : error.localizedDescription)
+        }
+      } receive: {
+        record($0.0, $0.1)
+      }
+      for (source, items) in Dictionary(grouping: photos, by: \.root) {
+        do {
+          // Check every drive in full before Photos is asked to remove anything.
+          for (i, target) in targets.enumerated() {
+            guard
+              let r = config.routes.first(where: {
+                $0.photos && $0.source == source && $0.drive == target.drive.id
+              })
+            else { throw Problem("Photos is not backed up on " + target.drive.name) }
+            let root = target.volume.root
+            try await PhotoEngine.remove(
+              ids: items.map(\.asset), library: r.url, media: root.appending(path: r.target),
+              archive: root.appending(path: r.archive), root: root,
+              verifyOnly: i < targets.count - 1, valid: valid)
+          }
+          for item in items { record(item, nil) }
+        } catch { for item in items { record(item, error.localizedDescription) } }
+      }
+      state.finished = true
+      state.free = freeSpace()
+      removal = state
+      removing = nil
+      library.selection = []
+      full.formUnion(routes.keys)
+      reload()
+      refresh()
     }
+  }
+  func stopCleaning() { removing?.cancel() }
+}
+
+enum Cleanup {
+  /// Empties the drive's own write cache, so a copy made moments ago survives a pulled cable.
+  static func flush(_ volume: Volume) throws {
+    let fd = open(volume.root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    guard fd >= 0 else { throw Problem("Cannot open " + volume.name) }
+    defer { close(fd) }
+    guard fcntl(fd, F_FULLFSYNC) == 0 else { throw Problem("Cannot flush " + volume.name) }
+  }
+  static func remove(
+    _ item: Item, targets: [(drive: Drive, volume: Volume)], routes: [String: Route],
+    permanently: Bool, valid: () -> Bool
+  ) throws {
+    guard valid() else { throw Problem("A chosen drive was disconnected") }
+    let src = URL(fileURLWithPath: item.id)
+    guard ordinaryCleanupAllowed(src), src.resolvingSymlinksInPath().path == src.path else {
+      throw Problem("Protected or inside an app or library")
+    }
+    var hash: String?
+    let backups = try targets.map { target in
+      guard
+        let e = item.copies.first(where: {
+          routes[$0.route]?.drive == target.drive.id && $0.status == "Verified"
+        }), let r = routes[e.route], !r.sensitive, !r.photos
+      else { throw Problem("No verified copy on " + target.drive.name) }
+      let dst = target.volume.root.appending(path: e.dest)
+      guard let copy = try? fingerprint(dst) else {
+        throw Problem("Missing from " + target.drive.name)
+      }
+      guard dst.resolvingSymlinksInPath().path == dst.path, try relative(src, r.url) == e.path,
+        try relative(dst, target.volume.root) == e.dest,
+        try fingerprint(src) + "|" + copy == e.stamp, hash == nil || hash == e.hash
+      else { throw Problem("Changed since it was last checked. Sync again.") }
+      hash = e.hash
+      return dst
+    }
+    guard let hash else { throw Problem("Choose at least one drive") }
+    try Transfer.remove(src, backups: backups, hash: hash, permanently: permanently, valid: valid)
   }
 }

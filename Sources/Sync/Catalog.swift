@@ -27,14 +27,26 @@ struct Entry: Identifiable, Hashable {
 }
 final class Catalog: @unchecked Sendable {
   private var db: OpaquePointer?
-  private let lock = NSLock()
+  private let lock = NSRecursiveLock()
   init(_ url: URL) throws {
     guard sqlite3_open(url.path, &db) == SQLITE_OK else { throw Problem("Cannot open catalogue") }
+    sqlite3_busy_timeout(db, 5000)
     try run("PRAGMA journal_mode=WAL")
     try run("PRAGMA synchronous=NORMAL")
     try run(
       "CREATE TABLE IF NOT EXISTS files(route TEXT,path TEXT,dest TEXT,stamp TEXT,hash TEXT,bytes INTEGER,date REAL,status TEXT,PRIMARY KEY(route,path))"
     )
+    var version: Int32 = 0
+    try run("PRAGMA user_version") { version = sqlite3_column_int($0, 0) }
+    if version < 1 {
+      // Stamps used to start with st_dev, which macOS reassigns on every mount.
+      try transaction {
+        try run(
+          "UPDATE files SET stamp=substr(stamp,instr(stamp,':')+1,instr(stamp,'|')-instr(stamp,':'))||substr(substr(stamp,instr(stamp,'|')+1),instr(substr(stamp,instr(stamp,'|')+1),':')+1) WHERE instr(stamp,'|')>0"
+        )
+        try run("PRAGMA user_version=1")
+      }
+    }
   }
   deinit { sqlite3_close(db) }
   func run(_ sql: String, _ values: [String] = [], row: (OpaquePointer) -> Void = { _ in }) throws {
@@ -60,6 +72,18 @@ final class Catalog: @unchecked Sendable {
       }
     }
   }
+  func transaction(_ body: () throws -> Void) throws {
+    lock.lock()
+    defer { lock.unlock() }
+    try run("BEGIN IMMEDIATE")
+    do {
+      try body()
+      try run("COMMIT")
+    } catch {
+      try? run("ROLLBACK")
+      throw error
+    }
+  }
   func put(_ e: Entry) throws {
     try run(
       "INSERT OR REPLACE INTO files VALUES(?,?,?,?,?,?,?,?)",
@@ -81,10 +105,38 @@ final class Catalog: @unchecked Sendable {
     return result
   }
 }
-func fingerprint(_ u: URL) throws -> String {
+func inspect(_ path: String) throws -> stat {
   var st = stat()
-  guard lstat(u.path, &st) == 0 else { throw Problem("Cannot inspect " + u.path) }
-  return "\(st.st_dev):\(st.st_ino):\(st.st_size):\(st.st_mtimespec):\(st.st_ctimespec)"
+  guard lstat(path, &st) == 0 else { throw Problem("Cannot inspect " + path) }
+  return st
+}
+/// Leaves out st_dev: it changes on every mount, and the drive marker already proves identity.
+func fingerprint(_ st: stat) -> String {
+  "\(st.st_ino):\(st.st_size):\(st.st_mtimespec):\(st.st_ctimespec)"
+}
+func fingerprint(_ u: URL) throws -> String { fingerprint(try inspect(u.path)) }
+
+func parallelMap<A, B>(_ items: [A], _ body: (A) -> B) -> [B] {
+  [B](unsafeUninitializedCapacity: items.count) { buffer, count in
+    guard let base = buffer.baseAddress, !items.isEmpty else { return }
+    DispatchQueue.concurrentPerform(iterations: items.count) { i in
+      (base + i).initialize(to: body(items[i]))
+    }
+    count = items.count
+  }
+}
+/// Runs `body` on at most `width` items at once. `receive` is called serially.
+func forEachParallel<A, B>(
+  _ items: [A], width: Int, _ body: @escaping (A) async throws -> B,
+  receive: (B) async throws -> Void
+) async throws {
+  try await withThrowingTaskGroup(of: B.self) { group in
+    for (i, item) in items.enumerated() {
+      if i >= width, let result = try await group.next() { try await receive(result) }
+      group.addTask { try await body(item) }
+    }
+    for try await result in group { try await receive(result) }
+  }
 }
 func relative(_ child: URL, _ root: URL) throws -> String {
   let prefix = root.standardizedFileURL.path + "/"

@@ -34,12 +34,15 @@ final class CatalogTests: XCTestCase {
     try data.write(to: source, options: .withoutOverwriting)
     defer { try? fm.removeItem(at: source) }
     let hash = try Transfer.copy(source, to: dest, root: root)
-    XCTAssertThrowsError(try Transfer.trash(source, backup: dest, hash: hash, valid: { false }))
+    XCTAssertThrowsError(
+      try Transfer.remove(source, backups: [dest], hash: hash, permanently: false, valid: { false })
+    )
     try Data("corruption".utf8).write(to: dest)
-    XCTAssertThrowsError(try Transfer.trash(source, backup: dest, hash: hash))
+    XCTAssertThrowsError(
+      try Transfer.remove(source, backups: [dest], hash: hash, permanently: false))
     XCTAssertEqual(try Data(contentsOf: source), data)
     _ = try Transfer.copy(source, to: dest, root: root)
-    try Transfer.trash(source, backup: dest, hash: hash)
+    try Transfer.remove(source, backups: [dest], hash: hash, permanently: false)
     XCTAssertFalse(fm.fileExists(atPath: source.path))
     XCTAssertEqual(try Data(contentsOf: dest), data)
   }

@@ -132,6 +132,37 @@ extension FunctionalTests {
       XCTAssertEqual(try Data(contentsOf: root.appending(path: "Copy/ab")), Data("later".utf8))
     }
 
+    func testPauseStopsMidCopyAndResumes() async throws {
+      let base = try worker()
+      for i in 0..<6 {
+        try Data(repeating: UInt8(i), count: 24 << 20).write(to: source.appending(path: "\(i)"))
+      }
+      let started = expectation(description: "Copying")
+      started.assertForOverFulfill = false
+      let work = Work(route: base.route, drive: base.drive, volume: base.volume, db: base.db) {
+        phase, _ in
+        if phase == "Copying" { started.fulfill() }
+      }
+      let job = Task { try await work.run(nil) }
+      await fulfillment(of: [started], timeout: 10)
+      job.cancel()
+      do {
+        try await job.value
+        XCTFail("Expected the sync to stop")
+      } catch is CancellationError {}
+      let paused = Set(try work.db.rows().map(\.status))
+      XCTAssertTrue(paused.contains("Pending"))
+      XCTAssertTrue(paused.isSubset(of: ["Pending", "Verified"]))
+      try await work.run(nil)
+      XCTAssertEqual(try work.db.rows().map(\.status), Array(repeating: "Verified", count: 6))
+      for i in 0..<6 {
+        XCTAssertTrue(
+          fm.contentsEqual(
+            atPath: source.appending(path: "\(i)").path,
+            andPath: root.appending(path: "Copy/\(i)").path))
+      }
+    }
+
     func testRejectReplacedDriveMarkerBeforeCopy() async throws {
       let work = try worker()
       XCTAssertTrue(work.valid)

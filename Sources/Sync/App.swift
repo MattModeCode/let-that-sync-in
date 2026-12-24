@@ -24,7 +24,7 @@ struct QuickMenu: View {
       NSApp.activate(ignoringOtherApps: true)
     }
     Button("Sync now") { m.sync() }
-    Button(m.paused ? "Resume" : "Pause after current transfers") { m.paused.toggle() }
+    Button(m.paused ? "Resume syncing" : "Pause syncing") { m.togglePause() }
     Divider()
     Button("Quit") { NSApp.terminate(nil) }
   }
@@ -53,10 +53,8 @@ struct Dashboard: View {
   @EnvironmentObject var m: Model
   @State var edit: Drive?
   @State var rename = ""
-  @State var selection = Set<String>()
-  @State var review = [Entry]()
   @State var history = [URL]()
-  let titles = ["Overview", "Drives", "Folders", "Files", "Free up space", "History"]
+  let titles = ["Overview", "Drives", "Folders", "Files", "Free up storage", "History"]
   let icons = [
     "water.waves", "externaldrive", "folder", "doc.text.magnifyingglass", "internaldrive",
     "clock.arrow.circlepath",
@@ -95,11 +93,15 @@ struct Dashboard: View {
             m.refresh()
             loadHistory()
           }.labelStyle(.iconOnly)
+          Button(
+            m.paused ? "Resume" : "Pause", systemImage: m.paused ? "play.fill" : "pause.fill"
+          ) { m.togglePause() }
+          .help(m.paused ? "Continue where syncing stopped" : "Stop copying now and resume later")
           Button("Sync now", systemImage: "arrow.triangle.2.circlepath") { m.sync() }
             .keyboardShortcut("r").buttonStyle(.borderedProminent)
         }
         if m.page == 3 || m.page == 4 {
-          files
+          Browser(model: m, cleaning: m.page == 4, library: m.library)
         } else {
           ScrollView {
             VStack(alignment: .leading, spacing: 14) {
@@ -115,14 +117,12 @@ struct Dashboard: View {
       }.padding(24).disabled(m.busy)
         .overlay {
           if m.busy {
-            ProgressView("Checking files…").padding(24).background(
+            Text("Can’t open the backup catalogue").padding(24).background(
               .regularMaterial, in: RoundedRectangle(cornerRadius: 16))
           }
         }
     }
     .onChange(of: m.page) { _, p in
-      selection = []
-      if p != 3 { m.scope = nil }
       m.reload()
       if p == 5 { loadHistory() }
     }
@@ -153,8 +153,8 @@ struct Dashboard: View {
         }
       }.padding().frame(width: 320)
     }
-    .sheet(isPresented: Binding(get: { !review.isEmpty }, set: { if !$0 { review = [] } })) {
-      cleanup
+    .sheet(isPresented: Binding(get: { m.removal != nil }, set: { _ in })) {
+      if let state = m.removal { RemovalProgress(model: m, state: state) }
     }
   }
   var overview: some View {
@@ -163,9 +163,11 @@ struct Dashboard: View {
         Text(
           m.config.drives.isEmpty
             ? "Choose your first drive"
-            : m.meters.isEmpty
-              ? (m.issues.isEmpty ? "Watching for changes" : "Needs attention")
-              : "Syncing \(m.meters.count) folders"
+            : m.paused
+              ? "Paused"
+              : m.meters.isEmpty
+                ? (m.issues.isEmpty ? "Watching for changes" : "Needs attention")
+                : "Syncing \(m.meters.count) folders"
         ).font(.title.bold())
         Text(
           "\(m.volumes.count) available volumes    ·    \(m.config.routes.count) folder assignments"
@@ -286,10 +288,9 @@ struct Dashboard: View {
       ForEach(Set(m.config.routes.map(\.source)).sorted(), id: \.self) { source in
         panel {
           Button {
-            m.search = ""
-            m.scope = source
+            m.library.search = ""
+            m.library.folder = source
             m.page = 3
-            m.reload()
           } label: {
             Label(URL(fileURLWithPath: source).lastPathComponent, systemImage: "folder.fill").font(
               .headline)
@@ -335,110 +336,6 @@ struct Dashboard: View {
         Text("Add a folder from Drives. Choose it again for each additional destination.")
       }
     }
-  }
-  func eligible(_ e: Entry) -> Bool {
-    guard e.status == "Verified", let r = m.route(e.route), !r.sensitive, m.volume(r.drive) != nil,
-      m.issues[r.id] == nil
-    else { return false }
-    return r.photos
-      || (!requiresProtection(r.source + "/" + e.path) && !isPhotosPath(r.source + "/" + e.path)
-        && !e.path.contains(".app/"))
-  }
-  func location(_ e: Entry) -> String {
-    guard let r = m.route(e.route) else { return "Stopped" }
-    return (m.drive(r.drive)?.name ?? "") + (m.volume(r.drive) == nil ? " · Offline" : "")
-  }
-  var files: some View {
-    let visible = m.entries.filter { m.route($0.route) != nil }
-    let selected = visible.filter { selection.contains($0.id) && eligible($0) }
-    return VStack(alignment: .leading) {
-      if let scope = m.scope {
-        Button("Clear filter · " + displayPath(scope)) {
-          m.scope = nil
-          m.reload()
-        }
-      }
-      TextField("Search destination paths across all drives", text: $m.search).textFieldStyle(
-        .roundedBorder
-      ).onChange(of: m.search) { _, _ in m.reload() }
-      Text(
-        m.page == 4
-          ? "All matches · Select one or more rows. Ineligible items are excluded."
-          : "Most recent 1,000 matches · One row per drive · Double-click to show in Finder"
-      ).foregroundStyle(.secondary)
-      List(visible, selection: $selection) { e in
-        HStack {
-          VStack(alignment: .leading) {
-            Text(e.dest).lineLimit(1).truncationMode(.middle)
-            Text(location(e) + " · " + e.date.formatted()).foregroundStyle(.secondary)
-          }
-          Spacer()
-          Text(size(e.bytes))
-          Text(m.page == 4 && !eligible(e) ? "Excluded" : e.status).foregroundStyle(
-            eligible(e) ? .primary : .secondary)
-        }.contentShape(Rectangle()).tag(e.id).onTapGesture(count: 2) {
-          if let r = m.route(e.route), let v = m.volume(r.drive) {
-            NSWorkspace.shared.activateFileViewerSelecting([v.root.appending(path: e.dest)])
-          }
-        }
-      }
-      if m.page == 4 {
-        HStack {
-          Button("Select eligible") { selection = Set(visible.filter(eligible).map(\.id)) }
-          Spacer()
-          Button("Remove verified files from Mac") { prepare(selected, false) }.disabled(
-            !selected.contains { m.route($0.route)?.photos == false })
-          Button("Remove synced photos and videos") { prepare(selected, true) }.disabled(
-            !selected.contains { m.route($0.route)?.photos == true })
-        }
-      }
-    }
-  }
-  func prepare(_ list: [Entry], _ photos: Bool) {
-    var seen = Set<String>()
-    review = list.filter { e in
-      guard let r = m.route(e.route), r.photos == photos else { return false }
-      return seen.insert(r.source + "/" + e.path).inserted
-    }
-  }
-  func coverage(_ e: Entry) -> String {
-    let key = (m.route(e.route)?.source ?? "") + "/" + e.path
-    let matching = (m.copies[key] ?? []).filter { $0.hash == e.hash }
-    let physical = Set(
-      matching.compactMap { item in m.route(item.route).flatMap { m.volume($0.drive)?.physical } })
-    return "\(physical.count) connected disks · " + matching.map(location).joined(separator: ", ")
-      + " · Recheck on " + location(e)
-  }
-  var cleanup: some View {
-    let photos = review.first.flatMap { m.route($0.route)?.photos } ?? false
-    return VStack(alignment: .leading, spacing: 12) {
-      Text("Remove \(review.count) items from this Mac?").font(.title2.bold())
-      Text(
-        "Up to \(size(review.reduce(0){$0+$1.bytes})) · \(selection.count-review.count) excluded or duplicate selections"
-      )
-      Text(
-        "Each item will be checked against one connected copy. A single copy can be lost if its drive fails. Keep two physical backups."
-      ).foregroundStyle(.orange)
-      List(review) { e in
-        VStack(alignment: .leading) {
-          Text(e.dest)
-          Text(coverage(e)).foregroundStyle(.secondary)
-        }
-      }
-      Text(
-        photos
-          ? "Photos moves items to Recently Deleted. If iCloud Photos is enabled, removal affects iCloud and all synced devices."
-          : "Files move to Trash. Empty Trash yourself to reclaim space.")
-      HStack {
-        Button("Cancel") { review = [] }.keyboardShortcut(.cancelAction)
-        Spacer()
-        Button("Verify and remove", role: .destructive) {
-          let items = review
-          review = []
-          m.clean(items)
-        }
-      }
-    }.padding(22).frame(width: 590, height: 480)
   }
   func loadHistory() {
     let drives = m.volumes.filter { m.drive($0.id) != nil }

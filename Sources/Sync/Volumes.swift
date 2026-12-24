@@ -43,8 +43,12 @@ struct Volume: Identifiable {
       func property(_ key: String) -> Any? {
         IORegistryEntryCreateCFProperty(entry, key as CFString, nil, 0)?.takeRetainedValue()
       }
-      if let medium = (property("Device Characteristics") as? Info)?["Medium Type"] as? String {
-        solid = medium == "Solid State"
+      if let device = property("Device Characteristics") as? Info {
+        if let medium = device["Medium Type"] as? String {
+          solid = medium == "Solid State"
+        } else if (device["Product Name"] as? String)?.contains("SSD") == true {
+          solid = true  // Samsung's T series omits the medium type.
+        }
       }
       if IOObjectConformsTo(entry, "IOUSBHostDevice") != 0,
         let code = property("Device Speed") as? Int

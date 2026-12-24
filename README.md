@@ -12,7 +12,7 @@
 
 1. **Add a drive.** Open **Drives**, connect a writable external disk and choose **Add drive**. The first drive enables **Open at login**. Turn it off in the sidebar if you prefer to start the app yourself.
 2. **Pick a folder.** Choose **Add folder**, select a folder on your Mac, then pick a dedicated destination on the drive. Repeat for a second drive if you want another copy.
-3. **Check your copies.** Open **Files** to see which drive holds each file and when it was checked. Double-click a row to find the copy in Finder.
+3. **Check your copies.** Open **Files** to browse thumbnails by folder and see which drives hold each file. Click a file to preview it, or right-click to show it in Finder.
 
 ## What you get
 
@@ -20,9 +20,11 @@
 |---|---|
 | Automatic backups | The menu bar app watches for changes and catches up when a registered drive returns. |
 | One-way sync | Deleting a file on your Mac leaves the external copy in place. **History** lets you restore earlier versions to a folder you choose. |
+| Fast checks | Unchanged files are recognized from their catalogue records, without reading them again, even after a drive is unplugged. Small files are copied in parallel. |
+| Pause | **Pause** stops at the next chunk. **Resume** continues from there. |
 | Verified transfers | The app compares SHA-256 checksums and checks file metadata. If a copy stops halfway through, it checks the saved chunks before resuming. |
 | Photos | Quit Photos, then choose **Add Photos** on an APFS drive. Browse originals, Live Photo pairs and playable video exports in Finder. The app also keeps library recovery copies. |
-| Free up space | Review selected items and their destinations. The app rechecks a connected copy before asking macOS to remove originals. |
+| Free up storage | Choose which drives must hold a copy, then pick whole folders or single files. Before each file is deleted, the app reads it in full and compares it with every chosen drive. A mismatch stays on your Mac. Delete permanently or move to Trash. |
 
 ## Install
 
@@ -43,7 +45,7 @@ Keep two verified copies on separate physical drives. Try restoring a file from 
 
 **Photos exports include hidden items and can contain location information.** Use an encrypted drive. Check that full-resolution originals are available locally and that files referenced outside the library are backed up separately. Removing items from Photos with iCloud Photos enabled also removes them from other synced devices.
 
-The app never empties Trash or Recently Deleted. Old versions stay on the external drive and use space until you manage them.
+**Delete permanently** can’t be undone on the Mac. The app never empties Trash or Recently Deleted, and never deletes copies from your drives. Old versions stay on the external drive and use space until you manage them.
 
 <details>
 <summary>Privacy and storage</summary>

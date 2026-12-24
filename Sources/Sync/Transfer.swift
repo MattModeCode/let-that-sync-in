@@ -43,7 +43,12 @@ enum Transfer {
   private static func file(_ parent: Int32, _ name: String, _ flags: Int32, device: dev_t? = nil)
     throws -> FileHandle
   {
-    let fd = openat(parent, physical(name), flags | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC, 0o600)
+    var fd: Int32 = -1
+    // macOS can report ENOENT when two threads create the same file at the same moment.
+    for _ in 0..<(flags & O_CREAT == 0 ? 1 : 10) {
+      fd = openat(parent, physical(name), flags | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC, 0o600)
+      if fd >= 0 || errno != ENOENT { break }
+    }
     guard fd >= 0 else { throw systemError() }
     let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     let info = try stamp(fd)
@@ -298,6 +303,7 @@ enum Transfer {
   static func matches(_ source: URL, _ destination: URL, hash: String) throws -> Bool {
     let a = try file(AT_FDCWD, source.standardizedFileURL.path, O_RDONLY)
     let b = try file(AT_FDCWD, destination.standardizedFileURL.path, O_RDONLY)
+    _ = fcntl(b.fileDescriptor, F_NOCACHE, 1)
     let src = try stamp(a.fileDescriptor)
     let dst = try stamp(b.fileDescriptor)
     guard !same(src, dst), src.st_size == dst.st_size,
@@ -310,16 +316,32 @@ enum Transfer {
     return true
   }
 
-  static func trash(_ source: URL, backup: URL, hash: String, valid: () -> Bool = { true }) throws {
+  /// Removes one Mac file, but only after every listed copy matches it byte for byte.
+  static func remove(
+    _ source: URL, backups: [URL], hash: String, permanently: Bool, valid: () -> Bool = { true }
+  ) throws {
     let original = try file(AT_FDCWD, source.standardizedFileURL.path, O_RDONLY)
-    let copy = try file(AT_FDCWD, backup.standardizedFileURL.path, O_RDONLY)
     let a = try stamp(original.fileDescriptor)
-    let b = try stamp(copy.fileDescriptor)
-    guard a.st_dev != b.st_dev, valid(), try matches(source, backup, hash: hash), valid() else {
-      throw failure("A freshly verified copy on a separate connected volume is required.")
+    let copies = try backups.map { url in
+      let copy = try file(AT_FDCWD, url.standardizedFileURL.path, O_RDONLY)
+      return (url, copy, try stamp(copy.fileDescriptor))
     }
-    try unchanged(backup, b)
+    guard !copies.isEmpty, valid() else { throw failure("Every chosen drive must be connected.") }
+    for (url, _, b) in copies {
+      guard a.st_dev != b.st_dev, try matches(source, url, hash: hash), valid() else {
+        throw failure("The copy on " + url.path + " does not match. The Mac file was kept.")
+      }
+    }
+    for (url, _, b) in copies { try unchanged(url, b) }
     try unchanged(source, a)
-    try FileManager.default.trashItem(at: source, resultingItemURL: nil)
+    if permanently {
+      guard unlink(source.path) == 0 else { throw systemError() }
+    } else {
+      try FileManager.default.trashItem(at: source, resultingItemURL: nil)
+    }
+    var info = stat()
+    guard lstat(source.path, &info) != 0, errno == ENOENT else {
+      throw failure("macOS did not remove the file.")
+    }
   }
 }
