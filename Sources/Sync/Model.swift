@@ -72,6 +72,8 @@ private func freeSpace() -> Int64 {
     discovering = false
   /// Folders compared with their drive since Free up storage opened, and whether all of it was read.
   private var checked = [String: Bool]()
+  /// Renamed in 0.2.2, so scans by earlier versions, which missed files, are not trusted.
+  private static let scanKey = "fullScan"
   private var photosRest = [String: Date](), generation = 0, removing: Task<Void, Never>?
   private var activity: NSObjectProtocol?
   private let folder: URL
@@ -232,7 +234,7 @@ private func freeSpace() -> Int64 {
       library.update(config, volumes)
       for r in config.routes {
         if volume(r.drive) == nil { checked[r.id] = nil }
-        if Date().timeIntervalSince1970 - UserDefaults.standard.double(forKey: "scan" + r.id)
+        if Date().timeIntervalSince1970 - UserDefaults.standard.double(forKey: Self.scanKey + r.id)
           > 86400 || issues[r.id] != nil || watchers[r.id] == nil
           || (library.cleaning && checked[r.id] == nil && library.required.contains(r.drive))
         {
@@ -292,7 +294,7 @@ private func freeSpace() -> Int64 {
           } else {
             UserDefaults.standard.set(String(token), forKey: r.id)
           }
-          if scan && left == 0 { UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "scan" + r.id) }
+          if scan && left == 0 { UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.scanKey + r.id) }
           if let m = meters[r.id], m.copied > 268_435_456, m.count > 0,
             m.copied / m.count > 1_048_576
           {
