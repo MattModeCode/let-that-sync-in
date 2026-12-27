@@ -150,6 +150,7 @@ extension FunctionalTests {
         for i in 0..<9 { try Data("\(folder) \(i)".utf8).write(to: url.appending(path: "\(i)")) }
       }
       let expected = try files(source).filter { !$0.contains(".ssh") }
+      XCTAssertEqual(mkfifo(source.appending(path: "Trip/pipe").path, 0o600), 0)
       XCTAssertEqual(expected.count, 36)
       do {
         try await work.run(nil)

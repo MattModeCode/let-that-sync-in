@@ -70,6 +70,8 @@ struct Work {
         return false
       }
       if folder { return true }
+      // Sockets and pipes belong to running programs and hold nothing to back up.
+      guard [S_IFREG, S_IFLNK].contains(info.st_mode & S_IFMT) else { return false }
       let path = try relative(u, r.url)
       if seen.insert(path).inserted { found.append((u, path, info.st_size, fingerprint(info))) }
       return false
