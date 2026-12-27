@@ -35,6 +35,8 @@ struct Folder: Identifiable {
   let id: String
   var count = 0, bytes: Int64 = 0, date = Date.distantPast
   var drives = [String: Int](), ready = [String](), readyBytes: Int64 = 0
+  /// Every file here is known and compared, so "all" means all.
+  var complete = true
   var cover: Item?
   var name: String { (id as NSString).lastPathComponent }
 }
@@ -62,6 +64,9 @@ struct Folder: Identifiable {
   var items = [Item]() { didSet { rebuild() } }
   var cleaning = false { didSet { if cleaning != oldValue { rebuild() } } }
   private var roots = [String: URL](), routes = [String: Route]()
+  /// Routes compared with their drive, and whether nothing was left unread. Absent means unchecked.
+  private var coverage = [String: Bool]()
+  @Published private(set) var held = [String: String]()
 
   init() {
     required = Set(UserDefaults.standard.stringArray(forKey: "requiredDrives") ?? [])
@@ -74,6 +79,22 @@ struct Folder: Identifiable {
     // Start strict: a file must be on every drive until the user says otherwise.
     let kept = required.intersection(ids)
     if kept != required || kept.isEmpty { required = kept.isEmpty ? ids : kept } else { rebuild() }
+  }
+
+  func cover(_ coverage: [String: Bool], _ held: [String: String]) {
+    guard coverage != self.coverage || held != self.held else { return }
+    self.coverage = coverage
+    self.held = held
+    if cleaning { rebuild() }
+  }
+  /// Folders on the chosen drives that cannot be offered yet, grouped by the reason.
+  var waiting: [(reason: String, folders: String)] {
+    Dictionary(
+      grouping: held.keys.compactMap { routes[$0] }.filter {
+        required.contains($0.drive) && !$0.sensitive && online($0.drive)
+      }, by: { held[$0.id] ?? "" }
+    ).map { ($0, Set($1.map(\.url.lastPathComponent)).sorted().formatted(.list(type: .and))) }
+      .sorted { $0.reason < $1.reason }
   }
 
   private nonisolated(unsafe) static var packages = [String: Bool]()
@@ -146,13 +167,15 @@ struct Folder: Identifiable {
     if required.isEmpty { return "Choose a drive" }
     var hash: String?
     var offline: String?
+    var unchecked: String?
     for d in drives where required.contains(d.id) {
       guard let e = copy(item, on: d.id), e.status == "Verified" else { return "Not on " + d.name }
       if roots[d.id] == nil { offline = d.name + " is disconnected" }
+      if coverage[e.route] == nil { unchecked = held[e.route] ?? "Not checked yet" }
       if let hash, hash != e.hash { return "Copies differ" }
       hash = e.hash
     }
-    return offline
+    return offline ?? unchecked
   }
   func url(_ item: Item) -> URL? {
     if item.onMac && !item.photos { return URL(fileURLWithPath: item.id) }
@@ -212,6 +235,13 @@ struct Folder: Identifiable {
         group.cover = item
       }
       for d in drives where holds(item, d.id) { group.drives[d.id, default: 0] += 1 }
+      if cleaning,
+        item.copies.contains(where: {
+          coverage[$0.route] != true && required.contains(routes[$0.route]?.drive ?? "")
+        })
+      {
+        group.complete = false
+      }
       if cleaning && reason == nil {
         group.ready.append(item.id)
         group.readyBytes += item.bytes
@@ -340,10 +370,15 @@ struct Browser: View {
       if cleaning { footer }
     }
     .quickLookPreview($preview, in: previews)
-    .onAppear { library.cleaning = cleaning }
+    .onAppear {
+      library.cleaning = cleaning
+      if cleaning { model.check() }
+    }
+    .onChange(of: library.required) { if cleaning { model.check() } }
     .onChange(of: cleaning) { _, on in
       preview = nil
       library.cleaning = on
+      if on { model.check() }
     }
     .sheet(isPresented: $confirm) { ConfirmRemoval(model: model, library: library) }
   }
@@ -372,6 +407,10 @@ struct Browser: View {
           "Only one copy is guaranteed to remain. If that drive fails, the files are gone.",
           systemImage: "exclamationmark.triangle.fill"
         ).font(.callout).foregroundStyle(.orange)
+      }
+      ForEach(library.waiting, id: \.reason) { group in
+        Label(group.folders + ": " + group.reason, systemImage: "hourglass")
+          .font(.callout).foregroundStyle(.secondary)
       }
     }
   }
@@ -452,11 +491,12 @@ struct Browser: View {
             Text("\(f.count.formatted()) files · \(size(f.bytes))").foregroundStyle(.secondary)
             if cleaning {
               Text(
-                f.ready.count == f.count
+                f.ready.count == f.count && f.complete
                   ? "All ready to delete"
                   : f.ready.isEmpty
                     ? "Nothing ready to delete yet"
-                    : "\(f.ready.count.formatted()) ready to delete · \(size(f.readyBytes))"
+                    : "\(f.ready.count.formatted()) of \(f.count.formatted()) ready to delete · \(size(f.readyBytes))"
+                      + (f.complete ? "" : " · folder not fully checked")
               ).font(.caption).foregroundStyle(f.ready.isEmpty ? Color.secondary : .green)
             }
             HStack(spacing: 8) {

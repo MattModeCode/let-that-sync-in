@@ -79,6 +79,18 @@ enum Transfer {
     }
   }
 
+  /// Makes the next read come from the drive. F_NOCACHE alone still returns pages already in memory.
+  static func uncache(_ file: FileHandle) throws {
+    let fd = file.fileDescriptor
+    _ = fcntl(fd, F_NOCACHE, 1)
+    let size = Int(try stamp(fd).st_size)
+    guard size > 0 else { return }
+    guard let map = mmap(nil, size, PROT_READ, MAP_SHARED, fd, 0), map != MAP_FAILED else {
+      throw systemError()
+    }
+    defer { munmap(map, size) }
+    guard msync(map, size, MS_SYNC | MS_INVALIDATE) == 0 else { throw systemError() }
+  }
   private static func digest(
     _ file: FileHandle, _ valid: () -> Bool, _ progress: (String, Int64) -> Void
   ) throws -> String {
@@ -275,7 +287,7 @@ enum Transfer {
       throw systemError()
     }
     try output.synchronize()
-    _ = fcntl(fd, F_NOCACHE, 1)
+    try uncache(output)
     let result = hex(hash.finalize())
     guard try digest(output, valid, progress) == result,
       try metadataMatches(input.fileDescriptor, fd)
@@ -303,7 +315,7 @@ enum Transfer {
   static func matches(_ source: URL, _ destination: URL, hash: String) throws -> Bool {
     let a = try file(AT_FDCWD, source.standardizedFileURL.path, O_RDONLY)
     let b = try file(AT_FDCWD, destination.standardizedFileURL.path, O_RDONLY)
-    _ = fcntl(b.fileDescriptor, F_NOCACHE, 1)
+    try uncache(b)
     let src = try stamp(a.fileDescriptor)
     let dst = try stamp(b.fileDescriptor)
     guard !same(src, dst), src.st_size == dst.st_size,

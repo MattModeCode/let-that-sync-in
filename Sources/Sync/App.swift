@@ -95,7 +95,7 @@ struct Dashboard: View {
           Text(titles[m.page]).font(.largeTitle.bold())
           Spacer()
           Button("Refresh", systemImage: "arrow.clockwise") {
-            m.refresh()
+            if m.page == 4 { m.check() } else { m.refresh() }
             loadHistory()
           }.labelStyle(.iconOnly)
           Button(
@@ -342,6 +342,14 @@ struct Dashboard: View {
                     try m.save(c)
                   }
                 }
+              }
+            }
+            if m.issues[r.id]?.contains("Full Disk Access") == true {
+              Button("Open Full Disk Access settings") {
+                NSWorkspace.shared.open(
+                  URL(
+                    string:
+                      "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!)
               }
             }
             if let stats = m.summaries[r.id] {

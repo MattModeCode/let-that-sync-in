@@ -60,6 +60,7 @@ final class LibraryTests: XCTestCase {
     XCTAssertEqual(library.blocker(named["key"]!), "Protected")
     XCTAssertFalse(named["gone.jpg"]!.onMac)
     XCTAssertEqual(named["both.jpg"]!.copies.count, 2)
+    XCTAssertTrue(library.ready.isEmpty)
     XCTAssertEqual(named["both.jpg"]!.date.timeIntervalSince1970, 1_700_000_000)
   }
 
@@ -84,6 +85,17 @@ final class LibraryTests: XCTestCase {
       let start = Date()
       library.items = Library.build(rows, routes)
       library.folder = source
+      // Catalogue rows alone are not enough. The drives must have been compared first.
+      XCTAssertTrue(library.ready.isEmpty)
+      XCTAssertEqual(library.blocker(library.items[0]), "Not checked yet")
+      library.cover(["r-one": true], ["r-two": "Checking the drive"])
+      XCTAssertTrue(library.ready.isEmpty)
+      XCTAssertEqual(library.blocker(library.items[0]), "Checking the drive")
+      library.cover(["r-one": true, "r-two": false], [:])
+      XCTAssertEqual(library.ready.count, 20_000)
+      XCTAssertFalse(library.folders.contains(where: \.complete))
+      library.cover(["r-one": true, "r-two": true], [:])
+      XCTAssertTrue(library.folders.allSatisfy(\.complete))
       XCTAssertEqual(library.folders.count, 20)
       XCTAssertEqual(library.folders.map(\.count).reduce(0, +), 20_000)
       library.selection = Set(library.ready)
@@ -137,6 +149,7 @@ final class MirrorTests: XCTestCase {
     // What macOS does in the background: rewrite the database, drop one file, add another.
     try Data("two!".utf8).write(to: database)
     try fm.removeItem(at: library.appending(path: "originals/3.heic"))
+    try fm.removeItem(at: library.appending(path: "originals/4.heic"))
     try Data("new".utf8).write(to: library.appending(path: "originals/new.heic"))
     let second = try await attempt()
     XCTAssertEqual(second.0, 7)

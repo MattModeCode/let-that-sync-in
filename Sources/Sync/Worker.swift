@@ -4,16 +4,21 @@ struct Work {
   let route: Route, drive: Drive, volume: Volume, db: Catalog
   let progress: (String, Int64) -> Void
   var valid: Bool { !Task.isCancelled && volume.valid(drive.marker) }
-  func run(_ paths: [String]?) async throws {
+  /// Brings the catalogue in line with the Mac and the drive, then copies what is missing.
+  /// `indexed` runs in between. It gets nil after a partial scan, or whether a full one read
+  /// everything. Returns how many files still need copying when `copying` is off.
+  @discardableResult func run(
+    _ paths: [String]?, copying: Bool = true, indexed: @MainActor (Bool?) -> Void = { _ in }
+  ) async throws -> Int {
     let r = route
     let v = volume
     guard valid, !r.sensitive || v.encrypted else {
       throw Problem("Drive missing or encryption required")
     }
     let base = v.root.appending(path: r.target)
-    guard try relative(base, v.root) == r.target, r.url.resolvingSymlinksInPath().path == r.source,
-      fm.isReadableFile(atPath: r.source)
+    guard try relative(base, v.root) == r.target, r.url.resolvingSymlinksInPath().path == r.source
     else { throw Problem("Check access to " + r.source) }
+    try requireAccess(r.source)
     if r.photos {
       guard v.format == "apfs" else { throw Problem("Choose APFS for the Photos recovery library") }
       guard
@@ -37,7 +42,8 @@ struct Work {
       try db.run(
         "UPDATE files SET status='Archived' WHERE route=? AND stamp!=?",
         [r.id, String(start.timeIntervalSince1970)])
-      return
+      await indexed(true)
+      return 0
     }
     var errors = [String]()
     var seen = Set<String>()
@@ -48,18 +54,24 @@ struct Work {
       known = Dictionary(
         uniqueKeysWithValues: try db.rows("WHERE route=?", [r.id]).map { ($0.path, $0) })
     }
-    func visit(_ u: URL) throws -> Bool {
+    // After a file, skipDescendants() drops the rest of its folder. Only ever skip a folder.
+    func visit(_ u: URL, skip: () -> Void = {}) throws -> Bool {
       guard !Task.isCancelled else { throw CancellationError() }
       let info = try inspect(u.path)
+      let folder = info.st_mode & S_IFMT == S_IFDIR
       if !v.encrypted && requiresProtection(u.path) {
         errors.append("Encryption required for " + u.lastPathComponent)
+        if folder { skip() }
         return false
       }
       if isPhotosPath(u.path) {
         errors.append("Set up Photos separately for " + u.lastPathComponent)
+        if folder { skip() }
         return false
       }
-      if info.st_mode & S_IFMT == S_IFDIR { return true }
+      if folder { return true }
+      // Sockets and pipes belong to running programs and hold nothing to back up.
+      guard [S_IFREG, S_IFLNK].contains(info.st_mode & S_IFMT) else { return false }
       let path = try relative(u, r.url)
       if seen.insert(path).inserted { found.append((u, path, info.st_size, fingerprint(info))) }
       return false
@@ -85,7 +97,7 @@ struct Work {
             })
         else { throw Problem("Cannot list " + p) }
         while let file = it.nextObject() as? URL {
-          do { if try !visit(file) { it.skipDescendants() } } catch is CancellationError {
+          do { _ = try visit(file) { it.skipDescendants() } } catch is CancellationError {
             throw CancellationError()
           } catch { errors.append(error.localizedDescription) }
         }
@@ -122,6 +134,11 @@ struct Work {
           [r.id, key, key + "/", key + "0"])
       }
       for item in queue { try db.put(item.1) }
+    }
+    await indexed(paths == nil ? errors.isEmpty : nil)
+    guard copying else {
+      if let first = errors.first { throw Problem("\(errors.count) issues · " + first) }
+      return queue.count
     }
     let bytes = queue.reduce(0) { $0 + $1.1.bytes }
     progress("Total", bytes)
@@ -184,5 +201,6 @@ struct Work {
     }
     guard valid else { throw CancellationError() }
     if let first = errors.first { throw Problem("\(errors.count) issues · " + first) }
+    return 0
   }
 }

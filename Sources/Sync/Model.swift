@@ -70,6 +70,10 @@ private func freeSpace() -> Int64 {
   private var db: Catalog!, watchers = [String: Changes](), jobs = [String: Task<Void, Never>]()
   private var pending = [String: Set<String>](), cursor = [String: UInt64](), full = Set<String>(),
     discovering = false
+  /// Folders compared with their drive since Free up storage opened, and whether all of it was read.
+  private var checked = [String: Bool]()
+  /// Renamed in 0.2.2, so scans by earlier versions, which missed files, are not trusted.
+  private static let scanKey = "fullScan"
   private var photosRest = [String: Date](), generation = 0, removing: Task<Void, Never>?
   private var activity: NSObjectProtocol?
   private let folder: URL
@@ -151,6 +155,7 @@ private func freeSpace() -> Int64 {
                 self.pending[r.id] = nil
               }
             }
+            self.cover()
           }
         }
       } catch {
@@ -188,9 +193,34 @@ private func freeSpace() -> Int64 {
         if generation == current {
           library.items = result.0
           summaries = result.1
+          cover()
         }
       } catch { notice = error.localizedDescription }
     }
+  }
+  /// Tells Free up storage which folders it may offer. Anything not compared is held back.
+  private func cover() {
+    var held = [String: String]()
+    var coverage = [String: Bool]()
+    for r in config.routes {
+      if let complete = checked[r.id] {
+        coverage[r.id] =
+          complete && jobs[r.id] == nil && !full.contains(r.id) && pending[r.id]?.isEmpty != false
+      } else {
+        held[r.id] =
+          issues[r.id] ?? (paused ? "Resume syncing to check the drive" : "Checking the drive")
+      }
+    }
+    library.cover(coverage, held)
+  }
+  /// Compares every file with the chosen drives again before any of them is offered for deletion.
+  func check() {
+    for r in config.routes where library.required.contains(r.drive) && jobs[r.id] == nil {
+      checked[r.id] = nil
+    }
+    photosRest = [:]
+    cover()
+    refresh()
   }
   func refresh() {
     // Before the early return, so a quick eject and reconnect is never missed.
@@ -203,12 +233,15 @@ private func freeSpace() -> Int64 {
       discovering = false
       library.update(config, volumes)
       for r in config.routes {
-        if Date().timeIntervalSince1970 - UserDefaults.standard.double(forKey: "scan" + r.id)
+        if volume(r.drive) == nil { checked[r.id] = nil }
+        if Date().timeIntervalSince1970 - UserDefaults.standard.double(forKey: Self.scanKey + r.id)
           > 86400 || issues[r.id] != nil || watchers[r.id] == nil
+          || (library.cleaning && checked[r.id] == nil && library.required.contains(r.drive))
         {
           full.insert(r.id)
         }
       }
+      cover()
       pump()
     }
   }
@@ -217,13 +250,18 @@ private func freeSpace() -> Int64 {
     for r in config.routes {
       guard jobs[r.id] == nil, let v = volume(r.drive), let d = drive(r.drive),
         let db,
-        !config.routes.contains(where: {
-          // A long Photos backup must not hold up the ordinary folders on the same disk.
-          jobs[$0.id] != nil && $0.photos == r.photos
-            && (r.photos || volume($0.drive)?.physical == v.physical)
-        }),
         // macOS touches the Photos library constantly, so let it settle between attempts.
         !r.photos || Date() > photosRest[r.id] ?? .distantPast
+      else { continue }
+      let copying = !config.routes.contains {
+        // A long Photos backup must not hold up the ordinary folders on the same disk.
+        jobs[$0.id] != nil && $0.photos == r.photos
+          && (r.photos || volume($0.drive)?.physical == v.physical)
+      }
+      // Free up storage needs only the comparison, so it does not wait for another folder's copies.
+      guard
+        copying
+          || (library.cleaning && !r.photos && full.contains(r.id) && checked[r.id] == nil)
       else { continue }
       let paths = Array(pending.removeValue(forKey: r.id) ?? [])
       let scan = full.remove(r.id) != nil || (!paths.isEmpty && issues[r.id] != nil)
@@ -246,9 +284,17 @@ private func freeSpace() -> Int64 {
           }
         }
         do {
-          try await work.run(scan ? nil : paths)
-          UserDefaults.standard.set(String(token), forKey: r.id)
-          if scan { UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "scan" + r.id) }
+          let left = try await work.run(scan ? nil : paths, copying: copying) { [weak self] in
+            if let complete = $0 { self?.checked[r.id] = complete }
+            self?.reload()
+          }
+          if left > 0 {
+            full.insert(r.id)
+            UserDefaults.standard.removeObject(forKey: r.id)
+          } else {
+            UserDefaults.standard.set(String(token), forKey: r.id)
+          }
+          if scan && left == 0 { UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.scanKey + r.id) }
           if let m = meters[r.id], m.copied > 268_435_456, m.count > 0,
             m.copied / m.count > 1_048_576
           {
@@ -267,6 +313,7 @@ private func freeSpace() -> Int64 {
             issues[r.id] =
               error is CancellationError
               ? "Drive disconnected during sync" : error.localizedDescription
+            if !copying && checked[r.id] != nil { full.insert(r.id) }
           }
           UserDefaults.standard.removeObject(forKey: r.id)
         }
@@ -344,6 +391,7 @@ private func freeSpace() -> Int64 {
       photosRest = [:]
       pump()
     }
+    cover()
   }
   func addDrive(_ v: Volume) throws {
     let marker = try v.register()
