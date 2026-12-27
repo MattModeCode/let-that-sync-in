@@ -25,7 +25,7 @@
 | Prepare to eject | Stops copies, checks, cleanup and previews on every registered drive, then tells you when Finder can eject it. If another of your apps still has files open there, the app names it. Syncing picks up again when you reconnect the drive. |
 | Verified transfers | The app compares SHA-256 checksums and checks file metadata. If a copy stops halfway through, it checks the saved chunks before resuming. |
 | Photos | Quit Photos, then choose **Add Photos** on an APFS drive. Browse originals, Live Photo pairs and playable video exports in Finder. The app also keeps library recovery copies. |
-| Free up storage | Choose which drives must hold a copy, then pick whole folders or single files. Before each file is deleted, the app reads it in full and compares it with every chosen drive. A mismatch stays on your Mac. Delete permanently or move to Trash. |
+| Free up storage | Choose which drives must hold a copy, then pick whole folders or single files. Opening the page compares every file with those drives, and nothing can be selected until its folder has been compared. Before each file is deleted, the app reads it in full from your Mac and from every chosen drive, and compares the two. A mismatch stays on your Mac. Delete permanently or move to Trash. |
 
 ## Install
 
@@ -38,7 +38,13 @@ swift test
 bash package.sh
 ```
 
-Unzip the archive in `dist/`, drag **Let That Sync In.app** into Applications and open it. Grant access only to the folders and drives you plan to use. Photos export requires full Photos access.
+Unzip the archive in `dist/`, drag **Let That Sync In.app** into Applications and open it. Grant access only to the folders and drives you plan to use. Photos export requires full Photos access. macOS protects some folders, such as Photo Booth Library, and only opens them to apps listed under **Full Disk Access** in Privacy & Security settings.
+
+macOS forgets these permissions when an ad hoc signed app is replaced. If you have a signing certificate, build with it to keep them.
+
+```sh
+SIGN_IDENTITY="Apple Development" bash package.sh
+```
 
 ## Before removing originals
 

@@ -19,7 +19,9 @@ if LC_ALL=C grep -E '/Users/[^/]+/|/private/var/folders/' "$stage/strings" > /de
   echo "Private build path found. Refusing to package." >&2
   exit 1
 fi
-codesign --force --sign - --identifier "$id" "$app"
+# macOS ties privacy permissions to the signature, and an ad hoc one changes with every build.
+# Set SIGN_IDENTITY for a build you install yourself. The certificate names its owner.
+codesign --force --sign "${SIGN_IDENTITY:--}" --identifier "$id" "$app"
 codesign --verify --strict "$app"
 zip="Let-That-Sync-In-$version-macOS-$arch.zip"
 ditto -c -k --norsrc --noextattr --keepParent "$app" "$stage/$zip"

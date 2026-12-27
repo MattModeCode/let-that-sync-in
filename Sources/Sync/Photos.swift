@@ -54,6 +54,7 @@ enum PhotoEngine {
   private static func digest(_ file: URL) throws -> String {
     let f = try FileHandle(forReadingFrom: file)
     defer { try? f.close() }
+    try Transfer.uncache(f)
     var h = SHA256()
     while let block = try f.read(upToCount: 4 << 20), !block.isEmpty {
       try Task.checkCancellation()
@@ -418,7 +419,8 @@ enum PhotoEngine {
         try check(valid)
         try safe(url, root)
         try safe(aside, root)
-        list.skipDescendants()
+        // After a file this would drop the rest of its folder.
+        if (try? inspect(url.path).st_mode & S_IFMT) == S_IFDIR { list.skipDescendants() }
         try fm.createDirectory(at: aside, withIntermediateDirectories: true)
         try fm.moveItem(
           at: url, to: aside.appendingPathComponent(UUID().uuidString + "-" + url.lastPathComponent)

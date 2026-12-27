@@ -132,6 +132,55 @@ extension FunctionalTests {
       XCTAssertEqual(try Data(contentsOf: root.appending(path: "Copy/ab")), Data("later".utf8))
     }
 
+    private func files(_ folder: URL) throws -> Set<String> {
+      Set(
+        try fm.subpathsOfDirectory(atPath: folder.path).filter {
+          var directory: ObjCBool = false
+          return fm.fileExists(atPath: folder.appending(path: $0).path, isDirectory: &directory)
+            && !directory.boolValue
+        })
+    }
+
+    /// 0.2.1 and earlier copied one file from each subfolder and called the folder complete.
+    func testEveryFileInEverySubfolderIsCopied() async throws {
+      let work = try worker(encrypted: false)
+      for folder in ["", "Trip/Photos", "Trip/Photos/Raw", "Trip/.ssh", "Event/Day 1"] {
+        let url = source.appending(path: folder)
+        try fm.createDirectory(at: url, withIntermediateDirectories: true)
+        for i in 0..<9 { try Data("\(folder) \(i)".utf8).write(to: url.appending(path: "\(i)")) }
+      }
+      let expected = try files(source).filter { !$0.contains(".ssh") }
+      XCTAssertEqual(expected.count, 36)
+      do {
+        try await work.run(nil)
+        XCTFail("Expected the protected folder to be reported")
+      } catch is Problem {}
+      XCTAssertEqual(try files(root.appending(path: "Copy")), expected)
+      XCTAssertEqual(Set(try work.db.rows().map(\.path)), expected)
+      XCTAssertTrue(try work.db.rows().allSatisfy { $0.status == "Verified" })
+    }
+
+    /// Free up storage relies on this pass to notice copies that vanished from the drive.
+    func testCheckWithoutCopyingFindsFilesMissingFromTheDrive() async throws {
+      let work = try worker()
+      let folder = source.appending(path: "Trip")
+      try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+      for i in 0..<4 { try Data("\(i)".utf8).write(to: folder.appending(path: "\(i)")) }
+      try await work.run(nil)
+      let copy = root.appending(path: "Copy/Trip/2")
+      try fm.removeItem(at: copy)
+      var complete: Bool?
+      let left = try await work.run(nil, copying: false) { complete = $0 }
+      XCTAssertEqual(left, 1)
+      XCTAssertEqual(complete, true)
+      XCTAssertFalse(fm.fileExists(atPath: copy.path))
+      XCTAssertEqual(
+        try work.db.rows("ORDER BY path").map(\.status),
+        ["Verified", "Verified", "Pending", "Verified"])
+      try await work.run(nil)
+      XCTAssertEqual(try Data(contentsOf: copy), Data("2".utf8))
+    }
+
     func testPauseStopsMidCopyAndResumes() async throws {
       let base = try worker()
       for i in 0..<6 {
@@ -147,7 +196,7 @@ extension FunctionalTests {
       await fulfillment(of: [started], timeout: 10)
       job.cancel()
       do {
-        try await job.value
+        _ = try await job.value
         XCTFail("Expected the sync to stop")
       } catch is CancellationError {}
       let paused = Set(try work.db.rows().map(\.status))

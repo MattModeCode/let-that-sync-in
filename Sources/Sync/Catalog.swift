@@ -159,6 +159,18 @@ func overlaps(_ a: String, _ b: String) -> Bool {
   let y = b.lowercased() + "/"
   return x.hasPrefix(y) || y.hasPrefix(x)
 }
+/// macOS reports its privacy block as EPERM, and ordinary file permissions as EACCES.
+func requireAccess(_ path: String) throws {
+  let handle = open(path, O_RDONLY | O_CLOEXEC)
+  if handle >= 0 {
+    close(handle)
+    return
+  }
+  throw Problem(
+    errno == EPERM
+      ? "macOS is blocking this folder. Turn on Let That Sync In under Full Disk Access, then reopen the app."
+      : "Check access to " + path)
+}
 func requiresProtection(_ path: String) -> Bool {
   let components = Set(path.lowercased().split(separator: "/"))
   return !components.isDisjoint(with: [
